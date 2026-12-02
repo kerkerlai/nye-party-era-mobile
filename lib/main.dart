@@ -9,11 +9,6 @@ import 'party_shell.dart';
 final FlutterLocalNotificationsPlugin localNotifications =
     FlutterLocalNotificationsPlugin();
 
-@pragma('vm:entry-point')
-void onBackgroundNotificationTap(NotificationResponse response) {
-  NotificationTapHub.instance.emitTap(response.payload);
-}
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
@@ -27,7 +22,7 @@ Future<void> main() async {
     ),
   );
 
-  const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+  const androidInit = AndroidInitializationSettings('@drawable/ic_stat_nye');
   const iosInit = DarwinInitializationSettings(
     requestAlertPermission: true,
     requestBadgePermission: true,
@@ -38,7 +33,6 @@ Future<void> main() async {
     onDidReceiveNotificationResponse: (NotificationResponse response) {
       NotificationTapHub.instance.emitTap(response.payload);
     },
-    onDidReceiveBackgroundNotificationResponse: onBackgroundNotificationTap,
   );
 
   try {

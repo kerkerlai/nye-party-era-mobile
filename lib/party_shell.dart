@@ -23,6 +23,7 @@ abstract class PartyNativeAdapter {
   Future<void> setWakelock(bool enabled);
   Future<void> triggerHaptic(String style);
   Future<void> playNativeWav(String wavBase64);
+  Future<void> copyToClipboard(String text);
   Future<void> requestNotificationPermission();
   Future<void> showNotification(
     int id,
@@ -35,8 +36,15 @@ abstract class PartyNativeAdapter {
   Future<String> startEmbeddedServer({
     required String firebaseDbUrl,
     required String nativeDeviceId,
+    String loggedInPlayerId = '',
+  });
+  Future<String> ensureEmbeddedServerAlive({
+    required String firebaseDbUrl,
+    required String nativeDeviceId,
+    String loggedInPlayerId = '',
   });
   void updateEmbeddedServerFirebaseUrl(String firebaseDbUrl);
+  void updateEmbeddedServerPlayerId(String playerId) {}
   Future<void> stopEmbeddedServer();
   Future<PartyWebSession> createWebSession({
     required String initialUrl,
@@ -126,6 +134,13 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
     } catch (_) {}
   }
 
+  @override
+  Future<void> copyToClipboard(String text) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {}
+  }
+
   Future<void> _doRequestNotificationPermission() async {
     try {
       await notifications
@@ -158,7 +173,8 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
     String body, {
     String? payload,
   }) async {
-    await requestNotificationPermission();
+    // 絕不在 showNotification（特別是背景推播執行緒）內彈 Android 權限視窗，避免鎖屏無法回應造成 _permInFlight 永久卡死！
+    // 權限統一由前景啟動／點擊「通知測試」時透過 requestNotificationPermission() 申請。
     const androidDetails = AndroidNotificationDetails(
       'nye_party_live_v2',
       '跨年賽桌與任務即時通知',
@@ -167,6 +183,8 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
       priority: Priority.max,
       visibility: NotificationVisibility.public,
       category: AndroidNotificationCategory.social,
+      groupKey: 'nye_party_live_group',
+      color: Color(0xFFFBBF24),
       playSound: true,
       enableVibration: true,
     );
@@ -174,22 +192,26 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
       presentAlert: true,
       presentBanner: true,
       presentList: true,
-      presentBadge: true,
+      presentBadge: false,
       presentSound: true,
-      interruptionLevel: InterruptionLevel.timeSensitive,
+      interruptionLevel: InterruptionLevel.active,
     );
-    await notifications.show(
-      id,
-      title,
-      body,
-      const NotificationDetails(android: androidDetails, iOS: iosDetails),
-      payload: payload,
-    );
+    try {
+      await notifications.show(
+        id,
+        title,
+        body,
+        const NotificationDetails(android: androidDetails, iOS: iosDetails),
+        payload: payload,
+      );
+    } catch (_) {}
   }
 
   @override
   Future<void> launchExternalUrl(Uri uri) async {
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {}
   }
 
   @override
@@ -201,19 +223,50 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
   Future<String> startEmbeddedServer({
     required String firebaseDbUrl,
     required String nativeDeviceId,
+    String loggedInPlayerId = '',
   }) async {
+    final useIosAudio = !kIsWeb && Platform.isIOS;
     _assetServer ??= LocalAssetServer(
       firebaseDbUrl: firebaseDbUrl,
       nativeDeviceId: nativeDeviceId,
+      loggedInPlayerId: loggedInPlayerId,
+      iosNativeAudio: useIosAudio,
     );
     _assetServer!.firebaseDbUrl = firebaseDbUrl;
     _assetServer!.nativeDeviceId = nativeDeviceId;
+    _assetServer!.loggedInPlayerId = loggedInPlayerId;
+    _assetServer!.iosNativeAudio = useIosAudio;
     return await _assetServer!.start();
+  }
+
+  @override
+  Future<String> ensureEmbeddedServerAlive({
+    required String firebaseDbUrl,
+    required String nativeDeviceId,
+    String loggedInPlayerId = '',
+  }) async {
+    final useIosAudio = !kIsWeb && Platform.isIOS;
+    _assetServer ??= LocalAssetServer(
+      firebaseDbUrl: firebaseDbUrl,
+      nativeDeviceId: nativeDeviceId,
+      loggedInPlayerId: loggedInPlayerId,
+      iosNativeAudio: useIosAudio,
+    );
+    _assetServer!.firebaseDbUrl = firebaseDbUrl;
+    _assetServer!.nativeDeviceId = nativeDeviceId;
+    _assetServer!.loggedInPlayerId = loggedInPlayerId;
+    _assetServer!.iosNativeAudio = useIosAudio;
+    return await _assetServer!.ensureAlive();
   }
 
   @override
   void updateEmbeddedServerFirebaseUrl(String firebaseDbUrl) {
     _assetServer?.firebaseDbUrl = firebaseDbUrl;
+  }
+
+  @override
+  void updateEmbeddedServerPlayerId(String playerId) {
+    _assetServer?.loggedInPlayerId = playerId;
   }
 
   @override
@@ -274,9 +327,6 @@ class RealPartyNativeAdapter implements PartyNativeAdapter {
       await androidCtrl.setMediaPlaybackRequiresUserGesture(false);
       await androidCtrl.enableZoom(true);
       await androidCtrl.setOnShowFileSelector((_) => onPickAvatarFile());
-      await androidCtrl.setOnPlatformPermissionRequest((request) {
-        request.grant();
-      });
     }
 
     await ctrl.loadRequest(Uri.parse(initialUrl));
@@ -306,12 +356,19 @@ class _PartyShellScreenState extends State<PartyShellScreen>
   PartyWebSession? _session;
   StreamSubscription<String>? _tapSub;
   FirebaseBackgroundWatcher? _bgWatcher;
+  Timer? _bgStartTimer;
+  bool _pickingAvatar = false;
+  bool _isInBackground = false;
+  bool _resumingSyncInFlight = false;
+  int _lifecycleEpoch = 0;
+  Map<String, Set<String>>? _pendingSeenMap;
   final List<String> _queuedTapPayloads = <String>[];
   String _embeddedOrigin = 'http://127.0.0.1:18765';
   final String _activeFirebaseUrl = AppConfig.defaultFirebaseDbUrl;
   String _nativeDeviceId = '';
   String _loggedInPlayerId = '';
   bool _pageReady = false;
+  bool _hasCommittedPage = false;
   bool _offline = false;
   int _progress = 0;
   int _notifSeq = 1;
@@ -335,6 +392,8 @@ class _PartyShellScreenState extends State<PartyShellScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _tapSub?.cancel();
+    _bgStartTimer?.cancel();
+    _bgStartTimer = null;
     _bgWatcher?.stopAndDrainSeenKeys();
     _bgWatcher = null;
     _adapter.setWakelock(false);
@@ -344,38 +403,103 @@ class _PartyShellScreenState extends State<PartyShellScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused ||
+    // 僅在真正退至背景或鎖屏 (paused/hidden) 時啟動背景守護器並釋放 Wakelock；略過短暫 inactive 避免重複下載
+    if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      _startBackgroundWatcherIfNeeded();
+      _lifecycleEpoch++;
+      _isInBackground = true;
+      _adapter.setWakelock(false);
+      _startBackgroundWatcherIfNeeded(_lifecycleEpoch);
     } else if (state == AppLifecycleState.resumed) {
-      _stopBackgroundWatcherAndSyncWeb();
+      // 通知權限彈窗／控制中心／Face ID 僅會觸發 inactive -> resumed，並非真正從背景返回，略過重連以免中斷整庫 SSE
+      final wasRealBg =
+          _isInBackground ||
+          _bgWatcher != null ||
+          _bgStartTimer != null ||
+          _pendingSeenMap != null ||
+          _offline;
+      _isInBackground = false;
+      _adapter.setWakelock(true);
+      if (!wasRealBg) return;
+      _lifecycleEpoch++;
+      _stopBackgroundWatcherAndSyncWeb(_lifecycleEpoch);
     }
   }
 
-  void _startBackgroundWatcherIfNeeded() {
+  void _mergeSeenMap(Map<String, List<String>>? incoming) {
+    if (incoming == null) return;
+    _pendingSeenMap ??= <String, Set<String>>{
+      'tables': <String>{},
+      'nudges': <String>{},
+      'claims': <String>{},
+      'approvedClaims': <String>{},
+      'themes': <String>{},
+      'scenes': <String>{},
+    };
+    incoming.forEach((k, list) {
+      if (list.isNotEmpty) {
+        final targetSet = _pendingSeenMap![k] ??= <String>{};
+        if (k == 'scenes') {
+          for (final sc in list) {
+            targetSet
+              ..remove(sc)
+              ..add(sc);
+          }
+        } else {
+          targetSet.addAll(list);
+        }
+      }
+    });
+  }
+
+  void _startBackgroundWatcherIfNeeded(int pauseEpoch) {
+    if (_pickingAvatar) return;
     if (_bgWatcher != null && _bgWatcher!.isRunning) return;
-    if (_loggedInPlayerId.trim().isEmpty || _activeFirebaseUrl.trim().isEmpty) {
+    if (_activeFirebaseUrl.trim().isEmpty) {
       return;
     }
-    _bgWatcher = FirebaseBackgroundWatcher(
-      firebaseDbUrl: _activeFirebaseUrl,
-      playerId: _loggedInPlayerId,
-      httpClientFactory: widget.backgroundHttpClientFactory,
-      onNotify: (title, body, payload) async {
-        await _adapter.showNotification(
-          _notifSeq++,
-          title,
-          body,
-          payload: payload,
-        );
-      },
-    );
-    _bgWatcher!.start();
+    // 延遲 2.5 秒再暫停前景 SSE（並視登入狀態啟動背景守護器）：避開短暫切 App／開相機相簿，保護 10GB 免費額度
+    _bgStartTimer?.cancel();
+    _bgStartTimer = Timer(const Duration(milliseconds: 2500), () {
+      _bgStartTimer = null;
+      if (!mounted || !_isInBackground || _pickingAvatar) return;
+      if (_lifecycleEpoch != pauseEpoch) return;
+      if (_activeFirebaseUrl.trim().isEmpty) {
+        return;
+      }
+      // 無論是否已登入皆暫停前景 WebView 整庫 SSE（帶 pauseEpoch，杜絕未登入 Android 鎖屏持續吃免費額度！）
+      final sess = _session;
+      if (sess != null && _pageReady) {
+        sess
+            .runJs(
+              'if (window.PartyDB && window.PartyDB.pauseStream) { window.PartyDB.pauseStream($pauseEpoch); }',
+            )
+            .catchError((_) {});
+      }
+      if (_loggedInPlayerId.trim().isEmpty) return;
+      if (_bgWatcher != null && _bgWatcher!.isRunning) return;
+      _bgWatcher = FirebaseBackgroundWatcher(
+        firebaseDbUrl: _activeFirebaseUrl,
+        playerId: _loggedInPlayerId,
+        httpClientFactory: widget.backgroundHttpClientFactory,
+        onNotify: (title, body, payload) async {
+          await _adapter.showNotification(
+            _notifSeq++,
+            title,
+            body,
+            payload: payload,
+          );
+        },
+      );
+      _bgWatcher!.start();
+    });
   }
 
-  Future<void> _stopBackgroundWatcherAndSyncWeb() async {
-    final seenMap = _bgWatcher?.stopAndDrainSeenKeys();
+  Future<void> _stopBackgroundWatcherAndSyncWeb(int resumeEpoch) async {
+    _resumingSyncInFlight = true;
+    _bgStartTimer?.cancel();
+    _bgStartTimer = null;
+    _mergeSeenMap(_bgWatcher?.stopAndDrainSeenKeys());
     _bgWatcher = null;
     _adapter.setWakelock(true);
 
@@ -383,38 +507,88 @@ class _PartyShellScreenState extends State<PartyShellScreen>
       _queuedTapPayloads.add(p);
     }
 
-    final sess = _session;
-    if (sess != null && !_offline) {
-      if (seenMap != null) {
-        final seenJsonStr = jsonEncode(seenMap);
-        try {
-          await sess.runJs(
-            'if (window.PartyApp && window.PartyApp.onNativeResume) { window.PartyApp.onNativeResume(${jsonEncode(seenJsonStr)}); }',
-          );
-        } catch (_) {}
-      } else {
-        try {
-          await sess.runJs(
-            'if (window.PartyApp && window.PartyApp.onNativeResume) { window.PartyApp.onNativeResume(null); }',
-          );
-        } catch (_) {}
+    var shouldFlushTaps = false;
+    try {
+      final sess = _session;
+      if (sess != null) {
+        final aliveOrigin = await _adapter.ensureEmbeddedServerAlive(
+          firebaseDbUrl: _activeFirebaseUrl,
+          nativeDeviceId: _nativeDeviceId,
+          loggedInPlayerId: _loggedInPlayerId,
+        );
+        // 若喚醒途中又立刻鎖屏，保留 _pendingSeenMap 留待下次完整回前景一併送出不遺失！
+        if (!mounted || _isInBackground || _lifecycleEpoch != resumeEpoch) {
+          return;
+        }
+        if (aliveOrigin != _embeddedOrigin || _offline) {
+          _embeddedOrigin = aliveOrigin;
+          _pageReady = false;
+          _pendingSeenMap = null;
+          if (mounted && _offline) setState(() => _offline = false);
+          await sess.loadUrl(_embeddedOrigin);
+          return;
+        }
+        final toDeliver = _pendingSeenMap;
+        _pendingSeenMap = null;
+        if (toDeliver != null) {
+          final seenPayload = toDeliver.map((k, v) => MapEntry(k, v.toList()));
+          final seenJsonStr = jsonEncode(seenPayload);
+          try {
+            await sess.runJs(
+              'if (window.PartyApp && window.PartyApp.onNativeResume) { window.PartyApp.onNativeResume(${jsonEncode(seenJsonStr)}, $resumeEpoch); }',
+            );
+          } catch (_) {}
+        } else {
+          try {
+            await sess.runJs(
+              'if (window.PartyApp && window.PartyApp.onNativeResume) { window.PartyApp.onNativeResume(null, $resumeEpoch); }',
+            );
+          } catch (_) {}
+        }
+        shouldFlushTaps = true;
       }
+    } finally {
+      if (_lifecycleEpoch == resumeEpoch) {
+        _resumingSyncInFlight = false;
+      }
+    }
+    if (shouldFlushTaps &&
+        mounted &&
+        !_isInBackground &&
+        _lifecycleEpoch == resumeEpoch) {
       await _flushQueuedTapPayloads();
+    }
+  }
+
+  Future<bool> _trySendTapPayload(PartyWebSession sess, String payload) async {
+    try {
+      final res = await sess.runJsWithResult(
+        '(function(){ if (window.PartyApp && window.PartyApp.handleNotificationTap) { window.PartyApp.handleNotificationTap(${jsonEncode(payload)}); return "ok"; } return "not_ready"; })()',
+      );
+      if (res.toString().contains('not_ready')) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
   Future<void> _deliverTapPayload(String payload) async {
     if (payload.trim().isEmpty) return;
     final sess = _session;
-    if (sess == null || !_pageReady || _offline) {
+    // 若 App 仍在背景、喚醒同步進行中，或背景監聽器尚未 drain 完 seenKeys，先排隊等 onNativeResume 完成再派發，杜絕重複通知與跳轉遺失！
+    if (sess == null ||
+        !_pageReady ||
+        _offline ||
+        _isInBackground ||
+        _resumingSyncInFlight ||
+        _bgWatcher != null) {
       _queuedTapPayloads.add(payload);
       return;
     }
-    try {
-      await sess.runJs(
-        'if (window.PartyApp && window.PartyApp.handleNotificationTap) { window.PartyApp.handleNotificationTap(${jsonEncode(payload)}); }',
-      );
-    } catch (_) {
+    final sent = await _trySendTapPayload(sess, payload);
+    if (!sent) {
       _queuedTapPayloads.add(payload);
     }
   }
@@ -427,11 +601,10 @@ class _PartyShellScreenState extends State<PartyShellScreen>
     final batch = List<String>.from(_queuedTapPayloads);
     _queuedTapPayloads.clear();
     for (final payload in batch) {
-      try {
-        await sess.runJs(
-          'if (window.PartyApp && window.PartyApp.handleNotificationTap) { window.PartyApp.handleNotificationTap(${jsonEncode(payload)}); }',
-        );
-      } catch (_) {}
+      final sent = await _trySendTapPayload(sess, payload);
+      if (!sent) {
+        _queuedTapPayloads.add(payload);
+      }
     }
   }
 
@@ -484,16 +657,17 @@ class _PartyShellScreenState extends State<PartyShellScreen>
   }
 
   Future<void> _initSession() async {
-      final prefs = await SharedPreferences.getInstance();
-      _nativeDeviceId = await _ensurePersistentDeviceId(prefs);
-      _loggedInPlayerId = prefs.getString('nye_logged_in_player_id') ?? '';
+    final prefs = await SharedPreferences.getInstance();
+    _nativeDeviceId = await _ensurePersistentDeviceId(prefs);
+    _loggedInPlayerId = prefs.getString('nye_logged_in_player_id') ?? '';
 
-      _embeddedOrigin = await _adapter.startEmbeddedServer(
+    _embeddedOrigin = await _adapter.startEmbeddedServer(
       firebaseDbUrl: _activeFirebaseUrl,
       nativeDeviceId: _nativeDeviceId,
+      loggedInPlayerId: _loggedInPlayerId,
     );
 
-    late PartyWebSession created;
+    PartyWebSession? created;
     created = await _adapter.createWebSession(
       initialUrl: _embeddedOrigin,
       onProgress: (p) {
@@ -506,11 +680,12 @@ class _PartyShellScreenState extends State<PartyShellScreen>
             _pageReady = false;
           });
         }
-        _injectRuntimeGlobals(created);
       },
       onPageFinished: () {
         _pageReady = true;
-        _injectRuntimeGlobals(created);
+        _hasCommittedPage = true;
+        final s = _session ?? created;
+        if (s != null) _injectRuntimeGlobals(s);
         _flushQueuedTapPayloads();
       },
       onError: (isMainFrame) {
@@ -529,6 +704,8 @@ class _PartyShellScreenState extends State<PartyShellScreen>
         _pageReady = true;
       });
       await _injectRuntimeGlobals(created);
+      // 啟動於前景即請求通知權限（修補 Android 13+ POST_NOTIFICATIONS 從未請求導致推播靜默丟棄）
+      await _adapter.requestNotificationPermission();
       await _flushQueuedTapPayloads();
     }
   }
@@ -591,6 +768,7 @@ class _PartyShellScreenState extends State<PartyShellScreen>
       ),
     );
     if (source == null) return const <String>[];
+    _pickingAvatar = true;
     try {
       final picked = await _imagePicker.pickImage(
         source: source,
@@ -603,6 +781,8 @@ class _PartyShellScreenState extends State<PartyShellScreen>
       return <String>[Uri.file(picked.path).toString()];
     } catch (_) {
       return const <String>[];
+    } finally {
+      _pickingAvatar = false;
     }
   }
 
@@ -616,11 +796,17 @@ class _PartyShellScreenState extends State<PartyShellScreen>
       } else if (type == 'play_wav') {
         final wavB64 = data['wavBase64'] as String? ?? '';
         await _adapter.playNativeWav(wavB64);
+      } else if (type == 'copy') {
+        final text = data['text'] as String? ?? '';
+        if (text.isNotEmpty) {
+          await _adapter.copyToClipboard(text);
+        }
       } else if (type == 'request_permission') {
         await _adapter.requestNotificationPermission();
       } else if (type == 'sync_player') {
         final pid = (data['playerId'] as String? ?? '').trim();
         _loggedInPlayerId = pid;
+        _adapter.updateEmbeddedServerPlayerId(pid);
         final prefs = await SharedPreferences.getInstance();
         if (pid.isEmpty) {
           await prefs.remove('nye_logged_in_player_id');
@@ -689,10 +875,33 @@ class _PartyShellScreenState extends State<PartyShellScreen>
       child: Scaffold(
         backgroundColor: const Color(0xFF080C16),
         body: SafeArea(
-          top: false,
-          bottom: false,
+          // Android 15+ 強制 Edge-to-Edge 時 WebView 的 env(safe-area-inset-*) 常回傳 0px，
+          // 故於 Android 啟用原生 SafeArea 避免狀態列／鏡頭挖孔與底部三鍵遮擋介面；iOS 維持全滿版由 WKWebView CSS 處理。
+          top: !kIsWeb && Platform.isAndroid,
+          bottom: !kIsWeb && Platform.isAndroid,
           child: Stack(
             children: [
+              if (_session == null && !_offline)
+                const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(
+                        color: Color(0xFFFBBF24),
+                        strokeWidth: 2.5,
+                      ),
+                      SizedBox(height: 14),
+                      Text(
+                        '🥂 正在啟動《跨年英雄紀元》…',
+                        style: TextStyle(
+                          color: Color(0xFFFBBF24),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (_session != null && !_offline) _session!.buildView(),
               if (_offline)
                 Center(
@@ -718,9 +927,21 @@ class _PartyShellScreenState extends State<PartyShellScreen>
                         const SizedBox(height: 18),
                         ElevatedButton.icon(
                           key: const Key('btn-offline-reload'),
-                          onPressed: () {
+                          onPressed: () async {
                             setState(() => _offline = false);
-                            _session?.reload();
+                            final aliveOrigin = await _adapter
+                                .ensureEmbeddedServerAlive(
+                                  firebaseDbUrl: _activeFirebaseUrl,
+                                  nativeDeviceId: _nativeDeviceId,
+                                  loggedInPlayerId: _loggedInPlayerId,
+                                );
+                            if (aliveOrigin != _embeddedOrigin ||
+                                !_hasCommittedPage) {
+                              _embeddedOrigin = aliveOrigin;
+                              await _session?.loadUrl(_embeddedOrigin);
+                            } else {
+                              await _session?.reload();
+                            }
                           },
                           icon: const Icon(Icons.refresh),
                           label: const Text('重新整理'),

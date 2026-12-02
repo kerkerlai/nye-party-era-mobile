@@ -10,12 +10,19 @@ import 'package:flutter/services.dart';
 ///   3. 在回傳 index.html 第一時間同步注入 Firebase 網址與硬體 Device ID，零非同步競爭！
 class LocalAssetServer {
   HttpServer? _server;
+  Future<String>? _startInFlight;
+  Future<String>? _ensureInFlight;
+  int _stopEpoch = 0;
   String firebaseDbUrl;
   String nativeDeviceId;
+  String loggedInPlayerId;
+  bool iosNativeAudio;
 
   LocalAssetServer({
     required this.firebaseDbUrl,
     required this.nativeDeviceId,
+    this.loggedInPlayerId = '',
+    this.iosNativeAudio = false,
   });
 
   int get port => _server?.port ?? 0;
@@ -23,25 +30,82 @@ class LocalAssetServer {
 
   Future<String> start({int preferredPort = 18765}) async {
     if (_server != null) return origin;
+    if (_startInFlight != null) return await _startInFlight!;
+    final job = _doStart(preferredPort: preferredPort);
+    _startInFlight = job;
     try {
-      _server = await HttpServer.bind(
+      return await job;
+    } finally {
+      if (identical(_startInFlight, job)) _startInFlight = null;
+    }
+  }
+
+  Future<String> _doStart({required int preferredPort}) async {
+    if (_server != null) return origin;
+    final epoch = _stopEpoch;
+    HttpServer bound;
+    try {
+      bound = await HttpServer.bind(
         InternetAddress.loopbackIPv4,
         preferredPort,
         shared: true,
       );
     } catch (_) {
-      _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      bound = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     }
+    if (_stopEpoch != epoch) {
+      await bound.close(force: true);
+      return origin;
+    }
+    _server = bound;
     _server!.listen(_handleRequest, onError: (_) {});
     return origin;
   }
 
-  Future<void> stop() async {
+  /// 檢查 iOS 長時間背景後本機 loopback socket 是否被系統收回；若已失效自動重啟（單飛保護避免並發重複綁定）！
+  Future<String> ensureAlive({int preferredPort = 18765}) async {
+    if (_ensureInFlight != null) return await _ensureInFlight!;
+    final job = _doEnsureAlive(preferredPort: preferredPort);
+    _ensureInFlight = job;
+    try {
+      return await job;
+    } finally {
+      if (identical(_ensureInFlight, job)) _ensureInFlight = null;
+    }
+  }
+
+  Future<String> _doEnsureAlive({required int preferredPort}) async {
+    final epoch = _stopEpoch;
+    final curPort = port;
+    if (_server != null && curPort > 0) {
+      try {
+        final sock = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          curPort,
+          timeout: const Duration(milliseconds: 350),
+        );
+        await sock.close();
+        if (_stopEpoch != epoch) return origin;
+        return origin;
+      } catch (_) {
+        await _closeServer();
+      }
+    }
+    if (_stopEpoch != epoch) return origin;
+    return await start(preferredPort: preferredPort);
+  }
+
+  Future<void> _closeServer() async {
     final srv = _server;
     _server = null;
     if (srv != null) {
       await srv.close(force: true);
     }
+  }
+
+  Future<void> stop() async {
+    _stopEpoch++;
+    await _closeServer();
   }
 
   static String contentTypeForPath(String path) {
@@ -57,6 +121,7 @@ class LocalAssetServer {
   }
 
   Future<void> _handleRequest(HttpRequest req) async {
+    var headersSent = false;
     try {
       var rel = Uri.decodeComponent(req.uri.path);
       if (rel.isEmpty || rel == '/') {
@@ -84,25 +149,35 @@ class LocalAssetServer {
 
       if (cleanRel == 'index.html') {
         final html = utf8.decode(rawBytes);
+        final restorePlayerJs = loggedInPlayerId.trim().isNotEmpty
+            ? 'if (!localStorage.getItem("nye_party_player_id")) localStorage.setItem("nye_party_player_id", ${jsonEncode(loggedInPlayerId)});'
+            : '';
         final injectedScript =
             '<script>'
             'window.__NYE_FIREBASE_DB_URL__ = ${jsonEncode(firebaseDbUrl)};'
             'window.__NYE_NATIVE_DEVICE_ID__ = ${jsonEncode(nativeDeviceId)};'
-            'try { localStorage.setItem("nye_device_id", ${jsonEncode(nativeDeviceId)}); } catch (_) {}'
+            'window.__NYE_IOS_NATIVE_AUDIO__ = ${iosNativeAudio ? "true" : "false"};'
+            'try { localStorage.setItem("nye_device_id", ${jsonEncode(nativeDeviceId)}); $restorePlayerJs } catch (_) {}'
             '</script>';
         final patched = html.replaceFirst('</head>', '$injectedScript</head>');
         final outBytes = utf8.encode(patched);
         req.response.headers.contentLength = outBytes.length;
+        headersSent = true;
         req.response.add(outBytes);
       } else {
         req.response.headers.contentLength = rawBytes.length;
+        headersSent = true;
         req.response.add(rawBytes);
       }
       await req.response.close();
     } catch (_) {
-      req.response.statusCode = HttpStatus.notFound;
-      req.response.write('Not found');
-      await req.response.close();
+      try {
+        if (!headersSent) {
+          req.response.statusCode = HttpStatus.notFound;
+          req.response.write('Not found');
+        }
+        await req.response.close();
+      } catch (_) {}
     }
   }
 }

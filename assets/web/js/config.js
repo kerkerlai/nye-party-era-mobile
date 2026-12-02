@@ -28,7 +28,12 @@ window.PARTY_CONFIG = {
     shareLabelB: "2027 展望",
     sharePromptB: "2027 年最想完成的一件事",
     ceremonyStage: 1, // 終局頒獎典禮揭曉階段 1~4
-    seasonStatus: "active", // active | settled
+    thighsInitialized: false, // 19:00 初次雙環秘密大腿配對完成標記（向下相容）
+    thighsInitState: "idle", // idle | assigning | done（三態鎖：防 16 機並發打碎雙環）
+    thighsInitAt: 0, // assigning 鎖逾時保護時間戳
+    seasonStatus: "active", // active | settling | settled
+    settlingAt: 0, // 終局結算鎖逾時自癒時間戳
+    resetNonce: 0, // 彩排重置版本號（變動時自動清所有連線手機本地通知／煙火快取）
     sceneOverride: "auto", // auto | pre_event | dining | party | happy_hour | theme | nye_gift | viewer
     activeDayKey: "2026-12-31",
     manualDayOverride: false,
@@ -100,9 +105,9 @@ window.PARTY_CONFIG = {
       maxPlayers: 8,
       cheerMode: "player",
       desc: "現場電視／桌遊對戰計分，完賽勾選贏家互認（可複選並列第 1）。",
-      howToPlay: "桌長可備註比賽項目；現場比完勾選贏家（可複選並列），經對手確認即入帳。",
-      scoringRule: "依人數給分（2人 +30、4人 +60 PT；🔥加成 +50%），並列均分保底 +20 PT，未勝 +5 PT。",
-      achievementRule: "👑【電玩大魔王 +80 PT】：計分局累計奪冠最多者，終局結算頒發。"
+      howToPlay: "桌長可備註比賽項目；現場比完勾選贏家（可複選並列），須由未入選之對手確認（全員平手則任 2 人確認）即入帳。",
+      scoringRule: "依人數給分（2人 +30、4人 +60、8人上限 +120 PT；🔥加成 +50%），並列均分保底 +20 PT（🔥+30），全員平手 +10 PT（不加成），未勝 +5 PT。",
+      achievementRule: "👑【電玩大魔王 +80 PT】：計分局累計奪冠最多者，終局結算頒發（並列同獲）。"
     },
     {
       id: "quick_draw",
@@ -146,7 +151,7 @@ window.PARTY_CONFIG = {
       cheerMode: "team_or_coop",
       desc: "8 題四選一默契考驗，支援「2人合作」或「4人 2v2 對抗」。",
       howToPlay: "連答 8 題禁止串供，同組選相同選項得 1 分（4 人局開賽前點組別可換隊）。",
-      scoringRule: "【2人合作】5～6 題 +25、7～8 題 +40 PT（未達 +5 PT）；【4人對抗】勝組 +30 PT（平手 +10 PT）。",
+      scoringRule: "【2人合作】5～6 題 +25、7～8 題 +40 PT（🔥加成 +50%），未達 +5 PT；【4人對抗】勝組 +30 PT（🔥加成 +50%），平手 +10 PT、未勝 +5 PT。",
       achievementRule: "💞【靈魂雙胞胎 +40 PT】：計分局單場同組命中達 6 題以上立即獲得。"
     },
     {
@@ -169,20 +174,20 @@ window.PARTY_CONFIG = {
       cheerMode: "player",
       desc: "翻牌 8.0 秒內講滿 3 個答案，對手投票判定，3 輪最高分勝。",
       howToPlay: "每人輪流 3 輪，8 秒內講滿 3 個答案。3～4 人局採對手共識投票，過半數投 ✅ 才得分（平票 +0）。",
-      scoringRule: "唯一最高分奪冠：2人 +30、3人 +45、4人 +60 PT（🔥加成 +50%）；並列第一平手各 +10 PT。"
+      scoringRule: "最高分奪冠：2人 +30、3人 +45、4人 +60 PT（🔥加成 +50%）；多人並列第 1 均分保底 +20 PT，全員平手各 +10 PT，未勝 +5 PT。"
     }
   ],
 
   // 成就徽章目錄 (自動判定背景觸發 vs 個人主頁只顯示需要同伴 Check 的 6 項)
   BADGE_CATALOG: [
-    // 👑 結算唯一冠 (+80 PT，終局結算自動頒發)
-    { code: "crown_social", tier: "crown", icon: "👑", name: "社交恐怖分子", points: 80, auto: true, desc: "與最多不同夥伴同桌＋互動解任務第 1 名" },
-    { code: "crown_switch", tier: "crown", icon: "👑", name: "電玩大魔王", points: 80, auto: true, desc: "電玩擂台計分局奪冠次數最高（並列同獲）" },
-    { code: "crown_prophet", tier: "crown", icon: "👑", name: "神預言家", points: 80, auto: true, desc: "場邊應援預測命中率最高" },
-    { code: "crown_agent", tier: "crown", icon: "👑", name: "王牌特務", points: 80, auto: true, desc: "隱藏任務完成數第 1 名" },
+    // 👑 終局四大王冠 (+80 PT，終局結算自動頒發，主指標並列第 1 皆同獲)
+    { code: "crown_social", tier: "crown", icon: "👑", name: "社交恐怖分子", points: 80, auto: true, desc: "同桌＋任務／神隊友互動過的不同夥伴數第 1 名（並列同獲）" },
+    { code: "crown_switch", tier: "crown", icon: "👑", name: "電玩大魔王", points: 80, auto: true, desc: "電玩擂台計分局奪冠次數第 1 名（並列同獲）" },
+    { code: "crown_prophet", tier: "crown", icon: "👑", name: "神預言家", points: 80, auto: true, desc: "場邊應援預測命中率第 1 名（需至少 3 場，無人達標降為 1 場，並列同獲）" },
+    { code: "crown_agent", tier: "crown", icon: "👑", name: "王牌特務", points: 80, auto: true, desc: "隱藏任務完成數第 1 名（並列同獲）" },
 
     // 🥈 遊戲里程碑 (+40 PT，100% 系統自動背景入帳)
-    { code: "mile_mingle", tier: "silver", icon: "🥂", name: "雨露均霑", points: 40, auto: true, desc: "與多數不同夥伴同桌玩過賽桌" },
+    { code: "mile_mingle", tier: "silver", icon: "🥂", name: "雨露均霑", points: 40, auto: true, desc: "與多位不同夥伴同桌玩過賽桌（9人以上需 8 位，8人以下需全員）" },
     { code: "mile_spy", tier: "silver", icon: "🕵️", name: "影帝級臥底", points: 40, auto: true, desc: "《誰是臥底》擔任內鬼存活獲勝" },
     { code: "mile_twins", tier: "silver", icon: "💞", name: "靈魂雙胞胎", points: 40, auto: true, desc: "《靈魂默契》計分局單場同答案 ≥6 題" },
     { code: "mile_sherlock", tier: "silver", icon: "🔍", name: "神探夏洛克", points: 40, auto: true, desc: "《小人攻防戰》所屬隊伍獲勝" },
@@ -193,13 +198,13 @@ window.PARTY_CONFIG = {
     { code: "fun_notary", tier: "fun", icon: "⚖️", name: "最佳公證人", points: 25, auto: true, desc: "擔任見證人累計滿 5 次" },
     { code: "fun_pioneer", tier: "fun", icon: "🚀", name: "破冰先鋒", points: 25, auto: true, maxPerDay: true, desc: "當日首位開桌完賽的桌長" },
 
-    // 🙌 個人主頁顯示的「6 個需要同伴 Check 互證打卡項目」 (auto: false)
-    { code: "chore_food", tier: "chore", icon: "🍱", name: "外送訂餐總召", points: 40, auto: false, maxCount: 2, needWitness: 2, desc: "統計餐點、訂餐或外出採買（2人見證，限2次）" },
-    { code: "chore_clean", tier: "chore", icon: "🧹", name: "家事小精靈", points: 40, auto: false, maxCount: 2, needWitness: 2, desc: "收拾桌面、洗碗或倒垃圾（2人見證，限2次）" },
-    { code: "chore_chef", tier: "chore", icon: "🍳", name: "大廚備料王", points: 40, auto: false, maxCount: 2, needWitness: 2, desc: "下廚煮鍋、烤肉、切水果或備宵夜（2人見證，限2次）" },
-    { code: "chore_driver", tier: "chore", icon: "🚗", name: "平安御用司機", points: 40, auto: false, maxCount: 1, needWitness: 2, desc: "負責開車接送往返或採買（2人見證，限1次）" },
-    { code: "chore_photo", tier: "chore", icon: "📸", name: "回憶攝影師", points: 30, auto: false, maxCount: 2, needWitness: 2, needLineAlbumCheck: true, desc: "拍合照或側拍並傳至群組相簿（2人見證，限2次）" },
-    { code: "morning_bird", tier: "morning", icon: "🌅", name: "晨間陽光鳥", points: 30, auto: false, maxCount: 3, needWitness: 1, desc: "06:30～09:00 早起現身客廳互證（每日1次，限3次）" }
+    // 🙌 個人主頁／遊戲舞台顯示的「6 個同伴 Check 互證打卡項目」（每日各限領 1 次，每天早上 08:00 自動刷新！）
+    { code: "chore_food", tier: "chore", icon: "🍱", name: "外送訂餐總召", points: 40, auto: false, dailyLimit: 1, needWitness: 2, desc: "統計餐點、訂餐或外出採買（2人見證，每日限1次，08:00 刷新）" },
+    { code: "chore_clean", tier: "chore", icon: "🧹", name: "家事小精靈", points: 40, auto: false, dailyLimit: 1, needWitness: 2, desc: "收拾桌面、洗碗或倒垃圾（2人見證，每日限1次，08:00 刷新）" },
+    { code: "chore_chef", tier: "chore", icon: "🍳", name: "大廚備料王", points: 40, auto: false, dailyLimit: 1, needWitness: 2, desc: "下廚煮鍋、烤肉、切水果或備宵夜（2人見證，每日限1次，08:00 刷新）" },
+    { code: "chore_driver", tier: "chore", icon: "🚗", name: "平安御用司機", points: 40, auto: false, dailyLimit: 1, needWitness: 2, desc: "負責開車接送往返或採買（2人見證，每日限1次，08:00 刷新）" },
+    { code: "chore_photo", tier: "chore", icon: "📸", name: "回憶攝影師", points: 30, auto: false, dailyLimit: 1, needWitness: 2, needLineAlbumCheck: true, desc: "拍合照或側拍並傳至群組相簿（2人見證，每日限1次，08:00 刷新）" },
+    { code: "morning_bird", tier: "morning", icon: "🌅", name: "晨間陽光鳥", points: 30, auto: false, dailyLimit: 1, needWitness: 1, desc: "06:30～09:00 早起現身客廳互證（1人見證，限此時段每日1次）" }
   ],
 
   // 100% 動態連動主辦人後台設定之正向計分規則產生器
@@ -207,28 +212,34 @@ window.PARTY_CONFIG = {
     const g = { ...this.DEFAULTS, ...(globalCfg || {}) };
     const id = typeof gameOrId === "string" ? gameOrId : gameOrId?.id;
     const unit = Number(g.partyEntryPts) || 15;
-    const partPt = Number(g.partyPartPts) ?? 5;
-    const tiePt = Number(g.partyTiePts) ?? 10;
-    const rate = Number(g.happyHourBonusRate) || 0.5;
+    const partPt = Number(g.partyPartPts ?? 5);
+    const tiePt = Number(g.partyTiePts ?? 10);
+    const rate = Number(g.happyHourBonusRate ?? 0.5);
     const hhPct = Math.round(rate * 100);
     const hhMult = 1 + rate;
     const win2 = Math.max(30, unit * 2);
+    const win3 = Math.max(30, unit * 3);
+    const win4 = Math.max(30, unit * 4);
+    const win8 = Math.max(30, unit * 8);
+    const minTieShareHh = Math.round(20 * hhMult);
 
     switch (id) {
       case "switch_free":
-        return `2人 +${win2}、4人 +${unit * 4} PT（🔥+${hhPct}%）；並列均分保底 +20 PT，完賽 +${partPt} PT。`;
+        return `2人 +${win2}、4人 +${win4}、8人上限 +${win8} PT（🔥+${hhPct}%）；並列均分保底 +20（🔥+${minTieShareHh}）、全員平手 +${tiePt}、完賽 +${partPt} PT。`;
       case "quick_draw":
-        return `2人 +${win2}、4人 +${unit * 4}、8人以上 +${unit * 8} PT（🔥+${hhPct}%），搶 2 勝奪冠，完賽 +${partPt} PT。`;
+        return `2人 +${win2}、4人 +${win4}、8人以上 +${win8} PT（🔥+${hhPct}%），搶 2 勝奪冠，完賽 +${partPt} PT。`;
       case "number_bomb":
-        return `2人局贏家 +${win2} PT；3人局存活各 +${Math.max(25, Math.floor((unit * 3) / 2))} PT（🔥+${hhPct}%），踩爆 +${partPt} PT。`;
+        return `2人局贏家 +${win2} PT；3人局存活各 +${Math.max(25, Math.floor(win3 / 2))} PT（🔥+${hhPct}%），踩爆 +${partPt} PT。`;
       case "rps_king":
         return `搶 3 勝贏家 +${win2} PT（🔥+${Math.round(win2 * hhMult)} PT），完賽 +${partPt} PT。`;
-      case "soul_sync_2v2":
-        return `【2人合作】5～6題 +25、7～8題 +40 PT（未達 +${partPt}）；【4人對抗】勝組 +${win2} PT（平手 +${tiePt}）。`;
+      case "soul_sync_2v2": {
+        const win4Team = Math.max(20, Math.floor(win4 / 2));
+        return `【2人合作】5～6題 +25、7～8題 +40 PT（🔥+${hhPct}%），未達 +${partPt}；【4人對抗】勝組 +${win4Team} PT（🔥+${hhPct}%），平手 +${tiePt}、未勝 +${partPt} PT。`;
+      }
       case "ito_numbers":
         return `過關每人：3人 +20、4人 +30、5人 +45、6人 +60、7人 +80、8人 +100 PT（🔥+${hhPct}%）；排錯 +${partPt} PT。`;
       case "five_seconds":
-        return `唯一最高分奪冠：2人 +${win2}、4人 +${unit * 4} PT（🔥+${hhPct}%）；總分並列平手各 +${tiePt} PT。`;
+        return `最高分奪冠：2人 +${win2}、3人 +${win3}、4人 +${win4} PT（🔥+${hhPct}%）；多人並列第 1 均分保底 +20、全員平手 +${tiePt}、完賽 +${partPt} PT。`;
       default:
         return (typeof gameOrId === "object" && gameOrId?.scoringRule) || "";
     }

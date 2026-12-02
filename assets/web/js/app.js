@@ -10,7 +10,20 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function escJsAttr(str) {
+    return String(str ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
   }
 
   // 使用 Unicode 編碼定義不當字詞過濾清單（App Store Guideline 1.2 自動字詞攔截）
@@ -23,7 +36,6 @@
       "\\u5f37\\u59e6",
       "\\u5e79\\u4f60\\u5a18",
       "\\u64cd\\u4f60\\u5abd",
-      "\\u83ca",
       "\\u53bb\\u6b7b",
       "\\u81ea\\u6bba",
       "\\u6bba\\u6b7b\\u4f60",
@@ -51,7 +63,7 @@
     if (player && player.id && getBlockedIdsSet().has(player.id)) {
       return `<span class="avatar-emoji" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.58)}px;">🙈</span>`;
     }
-    const name = player ? player.name : "?";
+    const name = String(player && player.name ? player.name : "?");
     const ch = [...name][0] || "?";
     const raw = player && player.avatar && !String(player.avatar).includes("dicebear.com")
       ? String(player.avatar).trim()
@@ -60,7 +72,7 @@
       return `<span class="avatar-emoji" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.58)}px;">${esc(raw)}</span>`;
     }
     if (raw) {
-      return `<img src="${esc(raw)}" alt="${esc(name)}" class="avatar-img" style="width:${size}px;height:${size}px;" onerror="this.outerHTML='<span class=\\'avatar-fallback\\' style=\\'width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;\\'>${esc(ch)}</span>'">`;
+      return `<img src="${esc(raw)}" alt="${esc(name)}" class="avatar-img" style="width:${size}px;height:${size}px;" onerror="this.outerHTML='<span class=\\'avatar-fallback\\' style=\\'width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;\\'>${escJsAttr(esc(ch))}</span>'">`;
     }
     return `<span class="avatar-fallback" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;">${esc(ch)}</span>`;
   }
@@ -85,23 +97,12 @@
   const PartyApp = {
     tab: "stage", // stage (第1順位) | dashboard (第2順位) | gm (第3順位)
     isGmUnlocked: false,
-    claimModalCard: null,
-    choreModalBadge: null,
     selectedLoginEmoji: "🦊",
     pendingLoginAvatarUrl: "",
     loginDraftName: "",
     loginDraftPin: "",
-    showLoginPin: false,
-    eulaAccepted: (function () {
-      try {
-        return localStorage.getItem("nye_eula_accepted") === "1";
-      } catch (_) {
-        return false;
-      }
-    })(),
+    showLoginPin: true,
     uploadingAvatar: false,
-    currentZoomScale: 1,
-    reactionTestState: { phase: "idle", fireAt: 0, lastMs: null },
     seenTableIds: new Set(),
     seenNudgeKeys: new Set(),
     seenClaimIds: new Set(),
@@ -145,9 +146,31 @@
       };
       document.body.addEventListener("input", markDirty);
       document.body.addEventListener("change", markDirty);
+      // 鍵盤彈出時隱藏底部導覽列（避免 Android adjustResize 把底欄頂到鍵盤正上方）＋ Escape 關閉最上層彈窗
+      document.addEventListener("focusin", (ev) => {
+        if (this.isTextInputEl(ev.target)) {
+          document.body.classList.add("kbd-open");
+        }
+      });
+      document.addEventListener("focusout", () => {
+        setTimeout(() => {
+          this.syncKbdOpenState();
+        }, 120);
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") this.handleBackButton();
+      });
+
       await window.PartyDB.syncClock();
       if (window.PartyFX && window.PartyFX.syncPlayerToNative) {
         window.PartyFX.syncPlayerToNative(getSavedPlayerId());
+      }
+      // 先啟 SSE 串流並等待首包 put / 填滿記憶體快取（冷啟動由 2 次全庫下載降為 1 次，省 50% 啟動流量！）
+      window.PartyDB.subscribeChanges(() => {
+        this.refreshAll({ isFirst: false, background: true });
+      });
+      if (window.PartyDB.waitForInitialStream) {
+        await window.PartyDB.waitForInitialStream(6000);
       }
       await this.refreshAll(true);
       if (this._pendingTapPayload) {
@@ -155,10 +178,6 @@
         this._pendingTapPayload = null;
         this.handleNotificationTap(queued);
       }
-
-      window.PartyDB.subscribeChanges(() => {
-        this.refreshAll({ isFirst: false, background: true });
-      });
 
       // 每秒平滑更新畫面上所有倒數計時器 (不重繪 DOM，零閃爍、不吃掉勾勾！)，每 5 秒檢查自動排程時段切換
       if (!urlParams.get("nosse")) {
@@ -171,12 +190,61 @@
       }
     },
 
+    isTextInputEl(el) {
+      if (!el || !el.isConnected) return false;
+      if (el.closest && el.closest(".hidden")) return false;
+      const tag = el.tagName;
+      if (tag === "TEXTAREA") return true;
+      if (tag !== "INPUT") return false;
+      const tp = (el.type || "").toLowerCase();
+      return (
+        tp !== "checkbox" &&
+        tp !== "radio" &&
+        tp !== "range" &&
+        tp !== "file" &&
+        tp !== "button" &&
+        tp !== "submit" &&
+        tp !== "reset"
+      );
+    },
+
+    isFormTypingEl(el) {
+      if (!el || !el.isConnected) return false;
+      if (el.closest && el.closest(".hidden")) return false;
+      const tag = el.tagName;
+      if (tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (tag !== "INPUT") return false;
+      const tp = (el.type || "").toLowerCase();
+      return tp !== "checkbox" && tp !== "radio" && tp !== "button" && tp !== "submit" && tp !== "reset" && tp !== "file";
+    },
+
+    syncKbdOpenState() {
+      document.body.classList.toggle("kbd-open", this.isTextInputEl(document.activeElement));
+    },
+
+    deferRenderUntilBlur(el) {
+      if (!el || el._deferHooked) return;
+      el._deferHooked = true;
+      this._renderPendingAfterTyping = true;
+      el.addEventListener(
+        "blur",
+        () => {
+          el._deferHooked = false;
+          setTimeout(() => {
+            const nowActive = document.activeElement;
+            if (this.isFormTypingEl(nowActive)) {
+              this.deferRenderUntilBlur(nowActive);
+              return;
+            }
+            this._renderPendingAfterTyping = false;
+            if (getSavedPlayerId()) this.render();
+          }, 260);
+        },
+        { once: true }
+      );
+    },
+
     handleBackButton() {
-      const zoom = document.getElementById("zoom-lightbox");
-      if (zoom && !zoom.classList.contains("hidden")) {
-        this.closeImageZoom();
-        return true;
-      }
       const splash = document.getElementById("result-splash");
       if (splash && !splash.classList.contains("hidden")) {
         this.closeResultSplash();
@@ -184,6 +252,7 @@
       }
       const modal = document.getElementById("party-modal");
       if (modal && !modal.classList.contains("hidden")) {
+        this._pendingConfirmAction = null;
         window.PartyGamesUI.closeModal();
         return true;
       }
@@ -197,6 +266,38 @@
         return true;
       }
       return false;
+    },
+
+    resetLocalNotificationCaches() {
+      this.seenTableIds.clear();
+      this.seenNudgeKeys.clear();
+      this.seenClaimIds.clear();
+      this.seenApprovedMyClaimIds.clear();
+      this.seenThemeSessionIds.clear();
+      this.shownResultSplashIds.clear();
+      this._nyeZeroFiredTargetMs = 0;
+      this._roundFxSeen = new Set();
+      this._roundFxPrimed = false;
+      this.lastKnownScene = null;
+      this.lastKnownSceneLabel = null;
+      this.lastKnownCeremonyStage = 1;
+      this.localCeremonyPreviewStage = 0;
+      this.initializedOnce = false;
+      this._lastMorningBirdOpen = null;
+      if (window.PartyGamesUI) {
+        window.PartyGamesUI.stopActiveRoomTimers?.();
+        window.PartyGamesUI.activeRoomTableId = null;
+        window.PartyGamesUI.minimizedRoomIds?.clear?.();
+      }
+    },
+
+    triggerNyeMidnightFireworksOnce(targetMs) {
+      const tMs = Number(targetMs || 0);
+      if (!tMs || this._nyeZeroFiredTargetMs === tMs) return false;
+      this._nyeZeroFiredTargetMs = tMs;
+      window.PartyFX.playFirecrackers();
+      window.PartyFX.launchFireworksShow({ celebration: true, durationMs: 3800 });
+      return true;
     },
 
     tickLiveCountdowns() {
@@ -229,10 +330,6 @@
           setTxt("lcd-hh", String(hh).padStart(2, "0"));
           setTxt("lcd-mm", String(mm).padStart(2, "0"));
           setTxt("lcd-ss", String(ss).padStart(2, "0"));
-          setTxt(
-            "lcd-inline-summary",
-            `${dd}日 ${String(hh).padStart(2, "0")}時 ${String(mm).padStart(2, "0")}分 ${String(ss).padStart(2, "0")}秒`
-          );
           if (remSec === 0) {
             this.checkSceneTransitionAndRender();
             return;
@@ -260,15 +357,14 @@
         }
       }
 
-      // 2c. 平滑更新【跨年煙火午夜盛典】倒數計時（歸零瞬間自動解鎖新年簽到禮！）
+      // 2c. 平滑更新【跨年煙火午夜盛典】倒數計時（歸零瞬間全場同步綻放煙火並解鎖新年簽到禮！）
       const nyeTimer = document.getElementById("nye-live-timer");
       if (nyeTimer) {
         const targetMs = Number(nyeTimer.getAttribute("data-target-ms") || 0);
         if (targetMs > 0) {
           const remMs = targetMs - effNow;
           if (remMs <= 0) {
-            window.PartyFX.playTone("win");
-            window.PartyFX.haptic("heavy");
+            this.triggerNyeMidnightFireworksOnce(targetMs);
             this.render();
             return;
           }
@@ -283,9 +379,33 @@
         }
       }
 
-      // 3. 更新賽桌集結倒數
+      // 2d. 偵測 06:30 / 09:00 晨間陽光鳥時段邊界切換，自動重繪解鎖或鎖定打卡按鈕
+      const mbNowOpen = Boolean(this.getMorningBirdWindowInfo().open);
+      if (this._lastMorningBirdOpen !== null && this._lastMorningBirdOpen !== mbNowOpen) {
+        this._lastMorningBirdOpen = mbNowOpen;
+        if (!this.isFormTypingEl(document.activeElement)) {
+          this.render();
+          return;
+        }
+        this.deferRenderUntilBlur(document.activeElement);
+      }
+      this._lastMorningBirdOpen = mbNowOpen;
+
+      // 3a. 更新房主催人廣播 20 秒冷卻倒數按鈕
+      let anyNudgeExpired = false;
+      document.querySelectorAll(".live-nudge-cd[data-nudge-until]").forEach((btn) => {
+        const untilMs = Number(btn.getAttribute("data-nudge-until") || 0);
+        if (!untilMs) return;
+        const remSec = Math.max(0, Math.ceil((untilMs - realNow) / 1000));
+        const nextTxt = remSec > 0 ? `📢 已廣播 (${remSec}s)` : "📢 廣播催人開戰";
+        if (btn.textContent.trim() !== nextTxt) {
+          btn.textContent = nextTxt;
+          if (remSec === 0) anyNudgeExpired = true;
+        }
+      });
+
+      // 3b. 更新賽桌集結倒數
       const nodes = document.querySelectorAll(".live-countdown[data-until]");
-      if (!nodes.length) return;
       let anyJustExpired = false;
       nodes.forEach((el) => {
         const until = Date.parse(el.getAttribute("data-until") || "");
@@ -293,16 +413,18 @@
         const sec = Math.max(0, Math.ceil((until - realNow) / 1000));
         const mm = String(Math.floor(sec / 60)).padStart(2, "0");
         const ss = String(sec % 60).padStart(2, "0");
-        const nextTxt = `⏳ 集結＆應援倒數 ${mm}:${ss}`;
+        const prefix = el.getAttribute("data-prefix") || "⏳ 集結";
+        const nextTxt = `${prefix} ${mm}:${ss}`;
         if (el.textContent.trim() !== nextTxt) {
           el.textContent = nextTxt;
           if (sec === 0) anyJustExpired = true;
         }
       });
-      if (anyJustExpired) {
-        const activeTag = document.activeElement?.tagName;
-        if (activeTag !== "INPUT" && activeTag !== "TEXTAREA" && activeTag !== "SELECT") {
+      if (anyJustExpired || anyNudgeExpired) {
+        if (!this.isFormTypingEl(document.activeElement)) {
           this.render();
+        } else {
+          this.deferRenderUntilBlur(document.activeElement);
         }
       }
     },
@@ -319,11 +441,11 @@
       box.innerHTML = `
         <div class="modal-head">
           <h3>${esc(title)}</h3>
-          <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
+          <button class="btn-close" onclick="PartyApp._pendingConfirmAction=null;PartyGamesUI.closeModal()">✕</button>
         </div>
         <p class="muted-sm" style="margin-bottom:16px;white-space:pre-line;">${esc(message)}</p>
         <div class="grid-2-btns">
-          <button class="btn btn-ghost" onclick="PartyGamesUI.closeModal()">取消</button>
+          <button class="btn btn-ghost" onclick="PartyApp._pendingConfirmAction=null;PartyGamesUI.closeModal()">取消</button>
           <button class="btn ${danger ? "btn-rose" : "btn-gold"}" onclick="PartyApp.runPendingConfirm()">${esc(confirmLabel)}</button>
         </div>
       `;
@@ -336,10 +458,11 @@
       if (fn) await fn();
     },
 
-    setGmUnlocked(val) {
+    setGmUnlocked(val, pinVersion = null) {
       this.isGmUnlocked = val;
-      if (slotPrefix) sessionStorage.setItem(`${slotPrefix}gm`, val ? "1" : "");
-      else localStorage.setItem("nye_party_gm", val ? "1" : "");
+      const verStr = val ? String(pinVersion ?? (Number(this.data.globalCfg?.gmPinVersion) || 1)) : "";
+      if (slotPrefix) sessionStorage.setItem(`${slotPrefix}gm`, verStr);
+      else localStorage.setItem("nye_party_gm", verStr);
       this.render();
     },
 
@@ -358,11 +481,11 @@
       modal.classList.remove("hidden");
       box.innerHTML = `
         <div class="modal-head">
-          <h3>👑 主辦人管理專區解鎖</h3>
+          <h3>🎛️ 主辦人控場專區解鎖</h3>
           <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
         </div>
         <p class="muted-sm" style="margin-bottom:12px;">此區為活動主辦人（Host）行程、分房與題庫管理專區。請輸入主辦人通行碼解鎖：</p>
-        <input type="password" inputmode="numeric" id="gm-unlock-modal-pin" class="input-dark" placeholder="請輸入主辦人管理通行碼" onkeydown="if(event.key==='Enter') PartyApp.submitGmUnlockModal()">
+        <input type="password" id="gm-unlock-modal-pin" class="input-dark" placeholder="請輸入主辦人管理通行碼" onkeydown="if(event.key==='Enter') PartyApp.submitGmUnlockModal()">
         <div class="grid-2-btns" style="margin-top:12px;">
           <button class="btn btn-ghost" onclick="PartyGamesUI.closeModal()">取消</button>
           <button class="btn btn-gold" onclick="PartyApp.submitGmUnlockModal()">🔑 解鎖進入管理專區</button>
@@ -373,10 +496,10 @@
 
     submitGmUnlockModal() {
       const inp = document.getElementById("gm-unlock-modal-pin");
-      const val = inp ? inp.value.trim() : "";
+      const val = this.normalizePinCode(inp ? inp.value : "");
       const ctx = this.getContext();
-      const expected = String(ctx.globalCfg?.gmPin || CFG.DEFAULT_GM_PIN).trim();
-      if (val === expected) {
+      const expected = this.normalizePinCode(ctx.globalCfg?.gmPin || CFG.DEFAULT_GM_PIN);
+      if (val && val === expected) {
         window.PartyGamesUI.closeModal();
         this.setGmUnlocked(true);
         this.switchTab("gm");
@@ -394,22 +517,56 @@
       this.render();
     },
 
-    onNativeResume(seenKeysObj = null) {
+    claimNotifKey(c) {
+      if (!c || !c.id) return "";
+      return `${c.id}_${c.created_at || ""}`;
+    },
+
+    resolveQuestionBanks(raw) {
+      const def = window.DEFAULT_QUESTION_BANKS || {};
+      if (!raw || typeof raw !== "object") return { ...def };
+      if (raw.__delta) {
+        const out = {};
+        Object.keys(def).forEach((cat) => {
+          const base = Array.isArray(def[cat]) ? def[cat] : [];
+          const delSet = new Set(Array.isArray(raw.deletedIds?.[cat]) ? raw.deletedIds[cat] : []);
+          const added = Array.isArray(raw.added?.[cat]) ? raw.added[cat] : [];
+          out[cat] = [...added, ...base.filter((item) => !delSet.has(item.id))];
+        });
+        return out;
+      }
+      return { ...def, ...raw };
+    },
+
+    onNativeResume(seenKeysObj = null, nativeEpoch = 0) {
+      let hasNewBgEvents = false;
       try {
         const parsed =
           typeof seenKeysObj === "string" && seenKeysObj
             ? JSON.parse(seenKeysObj)
             : seenKeysObj;
         if (parsed && typeof parsed === "object") {
-          (parsed.tables || []).forEach((id) => this.seenTableIds.add(id));
-          (parsed.nudges || []).forEach((k) => this.seenNudgeKeys.add(k));
-          (parsed.claims || []).forEach((id) => this.seenClaimIds.add(id));
-          (parsed.approvedClaims || []).forEach((id) => this.seenApprovedMyClaimIds.add(id));
-          (parsed.themes || []).forEach((id) => this.seenThemeSessionIds.add(id));
+          const arrays = [
+            [parsed.tables, this.seenTableIds],
+            [parsed.nudges, this.seenNudgeKeys],
+            [parsed.claims, this.seenClaimIds],
+            [parsed.approvedClaims, this.seenApprovedMyClaimIds],
+            [parsed.themes, this.seenThemeSessionIds],
+          ];
+          arrays.forEach(([arr, set]) => {
+            if (Array.isArray(arr) && arr.length > 0) {
+              hasNewBgEvents = true;
+              arr.forEach((id) => set.add(id));
+            }
+          });
+          if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
+            hasNewBgEvents = true;
+            this.lastKnownScene = String(parsed.scenes[parsed.scenes.length - 1]);
+          }
         }
       } catch (_) {}
       if (window.PartyDB && window.PartyDB.invalidateCacheAndSync) {
-        window.PartyDB.invalidateCacheAndSync();
+        window.PartyDB.invalidateCacheAndSync(hasNewBgEvents, Number(nativeEpoch) || 0);
       } else {
         this.refreshAll({ isFirst: false, background: true });
       }
@@ -433,8 +590,69 @@
       this.closeResultSplash();
       window.PartyGamesUI?.closeModal();
 
-      await this.refreshAll({ isFirst: false, background: false });
       const action = target.action || "";
+      // 預先標記被點擊目標為已看過（避免點擊推播喚醒早於 AppLifecycleState.resumed 時，detectRealtimeNotifications 重複彈通知與鈴聲！）
+      if (action === "open_table" && target.tableId) {
+        this.seenTableIds.add(target.tableId);
+      } else if (action === "verify_claim" && target.claimId) {
+        if (target.claimKey) {
+          this.seenClaimIds.add(target.claimKey);
+        } else {
+          const matchedC = (this.data.claims || []).find((x) => x.id === target.claimId);
+          if (matchedC) this.seenClaimIds.add(this.claimNotifKey(matchedC));
+        }
+      } else if (action === "open_claim_detail" && target.claimId) {
+        this.seenApprovedMyClaimIds.add(target.claimId);
+      } else if (action === "open_stage") {
+        if (target.sessionId) this.seenThemeSessionIds.add(target.sessionId);
+        if (target.scene) this.lastKnownScene = String(target.scene);
+      }
+
+      // 點擊鎖屏／背景推播喚醒時，先單鍵直連雲端更新 global 設定與目標紀錄（僅 ~1-2 KB），避免撞到舊場景或過期快取！
+      let prefetchedTbl = null;
+      const prefetch = [
+        window.PartyDB.select("config", "key=eq.global", { forceNetwork: true }).catch(() => null),
+      ];
+      if (action === "open_table" && target.tableId) {
+        prefetch.push(
+          window.PartyDB.select("tables", `id=eq.${encodeURIComponent(target.tableId)}`, {
+            forceNetwork: true,
+          })
+            .then((rows) => {
+              prefetchedTbl = (rows && rows[0]) || null;
+              return rows;
+            })
+            .catch(() => null)
+        );
+      } else if ((action === "verify_claim" || action === "open_claim_detail") && target.claimId) {
+        prefetch.push(
+          window.PartyDB.select("claims", `id=eq.${encodeURIComponent(target.claimId)}`, {
+            forceNetwork: true,
+          }).catch(() => null)
+        );
+      } else if (action === "open_stage") {
+        prefetch.push(
+          window.PartyDB.select("theme_sessions", "", { forceNetwork: true }).catch(() => null)
+        );
+      }
+      await Promise.all(prefetch);
+      // 若點擊已結束賽桌通知，同步直拉該桌最新帳本與應援紀錄，避免結算彈窗讀到鎖屏前快取顯示 0 PT！
+      if (action === "open_table" && prefetchedTbl && prefetchedTbl.status === "finished") {
+        await Promise.all([
+          window.PartyDB.select("ledger", "order=created_at.desc", { forceNetwork: true }).catch(() => null),
+          window.PartyDB.select("cheers", `table_id=eq.${encodeURIComponent(target.tableId)}`, {
+            forceNetwork: true,
+          }).catch(() => null),
+        ]);
+      }
+
+      await this.refreshAll({ isFirst: false, background: false });
+      // refreshAll 內的即時偵測可能剛彈出賽果開獎卡，點推播導航前再次關閉避免蓋住目標卡片／彈窗！
+      this.closeResultSplash();
+
+      // 未登入或剛被 GM 移除退回登入頁時，不應在登入頁上方強開賽桌／任務彈窗
+      const ctxAfterTap = this.getContext();
+      if (!getSavedPlayerId() || !ctxAfterTap.me) return;
 
       if (action === "open_table" && target.tableId) {
         const tbl = (this.data.tables || []).find((t) => t.id === target.tableId);
@@ -443,7 +661,12 @@
         if (tbl && tbl.status === "finished") {
           this.openTableHistoryModal(tbl.id);
         } else if (tbl && tbl.status !== "cancelled") {
-          window.PartyGamesUI?.openRoomWindow(tbl.id);
+          const scNow = ctxAfterTap.sceneInfo?.scene;
+          if (scNow !== "party" && scNow !== "happy_hour") {
+            this.toast("ℹ️ 目前時段暫停開放自由對戰室！");
+          } else {
+            window.PartyGamesUI?.openRoomWindow(tbl.id);
+          }
         } else {
           this.toast("ℹ️ 該賽桌已結束或已取消！");
         }
@@ -452,13 +675,15 @@
 
       if (action === "verify_claim" && target.claimId) {
         if (window.PartyGamesUI?.activeRoomTableId) {
-          window.PartyGamesUI.minimizeRoomWindow();
+          window.PartyGamesUI.minimizeRoomWindow(true);
         }
         this.tab = "stage";
         this.render();
         setTimeout(() => {
           const cardEl = document.getElementById(`verify-card-${target.claimId}`);
           if (cardEl) {
+            const det = cardEl.closest("details");
+            if (det) det.open = true;
             cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
             cardEl.classList.add("pulse-focus");
             setTimeout(() => cardEl.classList.remove("pulse-focus"), 2400);
@@ -471,7 +696,7 @@
 
       if (action === "open_claim_detail" && target.claimId) {
         if (window.PartyGamesUI?.activeRoomTableId) {
-          window.PartyGamesUI.minimizeRoomWindow();
+          window.PartyGamesUI.minimizeRoomWindow(true);
         }
         this.tab = "dashboard";
         this.render();
@@ -481,7 +706,7 @@
 
       if (action === "open_stage") {
         if (window.PartyGamesUI?.activeRoomTableId) {
-          window.PartyGamesUI.minimizeRoomWindow();
+          window.PartyGamesUI.minimizeRoomWindow(true);
         }
         this.switchTab("stage");
       }
@@ -503,11 +728,24 @@
           ✕ 關閉視窗
         </button>
       `;
+      this._splashKind = "final";
+      this._resultSplashOpenedAt = Date.now();
       el.classList.remove("hidden");
       clearTimeout(this._resultSplashTimer);
     },
 
     switchTab(t, anchorId = "") {
+      if (window.PartyGamesUI && window.PartyGamesUI.activeRoomTableId) {
+        const curRoomId = window.PartyGamesUI.activeRoomTableId;
+        if (t !== "stage" || this.tab === "stage") {
+          window.PartyGamesUI.minimizedRoomIds.add(curRoomId);
+          window.PartyGamesUI.activeRoomTableId = null;
+          window.PartyGamesUI.stopActiveRoomTimers?.();
+          window.PartyGamesUI.blurOverlayFocus?.();
+          document.getElementById("game-room-overlay")?.classList.add("hidden");
+          window.PartyGamesUI.syncSpectatorPresence?.(curRoomId, false);
+        }
+      }
       this.tab = t;
       this.render();
       if (anchorId) {
@@ -533,50 +771,86 @@
       this._toastTimer = setTimeout(() => el.classList.remove("show"), 3400);
     },
 
-    // --- 高清攻略圖卡全螢幕點擊放大檢視器 ---
-    openImageZoom(src, title) {
-      const box = document.getElementById("zoom-lightbox");
-      const img = document.getElementById("zoom-target-img");
-      const titleEl = document.getElementById("zoom-title");
-      const scrollArea = document.getElementById("zoom-scroll-area");
-      if (!box || !img) return;
-      img.src = src;
-      if (titleEl) titleEl.textContent = title || "📖 攻略圖卡放大檢視";
-      box.classList.remove("hidden");
-      this.setImageZoomScale(1.85); // 預設點開直接放大至清晰好讀的 1.85x！
-      if (scrollArea) {
-        scrollArea.scrollTop = 0;
-        scrollArea.scrollLeft = 0;
+    copyText(str, label = "文字") {
+      const text = String(str ?? "");
+      if (!text.trim()) {
+        this.toast(`ℹ️ 目前尚未設定${label}！`);
+        return;
+      }
+      if (window.NYEPartyBridge && typeof window.NYEPartyBridge.postMessage === "function") {
+        try {
+          window.NYEPartyBridge.postMessage(JSON.stringify({ type: "copy", text }));
+          this.toast(`已複製${label}！`);
+          return;
+        } catch (_) {}
+      }
+      const fallbackCopy = () => {
+        let ta = null;
+        try {
+          ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.setSelectionRange(0, text.length);
+          const ok = document.execCommand("copy");
+          ta.blur();
+          document.body.removeChild(ta);
+          ta = null;
+          return Boolean(ok);
+        } catch (_) {
+          if (ta && ta.parentNode) {
+            try {
+              ta.blur();
+              ta.parentNode.removeChild(ta);
+            } catch (__) {}
+          }
+          return false;
+        } finally {
+          this.syncKbdOpenState?.();
+        }
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard
+          .writeText(text)
+          .then(() => this.toast(`已複製${label}！`))
+          .catch(() => {
+            if (fallbackCopy()) this.toast(`已複製${label}！`);
+            else this.toast(`⚠️ 複製${label}失敗，請長按手動複製！`);
+          });
+      } else {
+        if (fallbackCopy()) this.toast(`已複製${label}！`);
+        else this.toast(`⚠️ 複製${label}失敗，請長按手動複製！`);
       }
     },
 
-    closeImageZoom() {
-      const box = document.getElementById("zoom-lightbox");
-      if (box) box.classList.add("hidden");
+    // --- 秘密大腿偷看卡（展開 5 秒後自動蓋回防誤洩！） ---
+    toggleThighPeek(el) {
+      if (!el) return;
+      clearTimeout(this._thighPeekTimer);
+      const nowOpen = el.classList.toggle("revealed");
+      if (nowOpen) {
+        this._thighPeekTimer = setTimeout(() => {
+          el.classList.remove("revealed");
+        }, 5000);
+      }
     },
 
-    setImageZoomScale(scale) {
-      this.currentZoomScale = scale;
-      const img = document.getElementById("zoom-target-img");
-      if (!img) return;
-      img.style.width = `${Math.round(scale * 100)}%`;
-      img.style.cursor = scale >= 2.6 ? "zoom-out" : "zoom-in";
-    },
-
-    cycleImageZoomScale() {
-      const next =
-        this.currentZoomScale < 1.5
-          ? 1.85
-          : this.currentZoomScale < 2.4
-          ? 2.7
-          : 1;
-      this.setImageZoomScale(next);
-    },
-
-    // --- 賽局結束 3 秒勝負開獎彈窗 (原地彈出顯示勝負與個人得分，不跳動捲軸！) ---
-    closeResultSplash() {
+    // --- 賽局結束勝負開獎彈窗 (900ms 防誤觸保護，原地彈出顯示勝負與個人得分，不跳動捲軸！) ---
+    closeResultSplash(fromBackdrop = false) {
+      if (
+        fromBackdrop &&
+        this._splashKind === "final" &&
+        this._resultSplashOpenedAt &&
+        Date.now() - this._resultSplashOpenedAt < 900
+      ) {
+        return;
+      }
       clearTimeout(this._resultSplashTimer);
       this._splashKind = "";
+      this._resultSplashOpenedAt = 0;
       const el = document.getElementById("result-splash");
       if (el) el.classList.add("hidden");
     },
@@ -628,7 +902,7 @@
           detailTxt = entries
             .map(([pid, v]) => {
               const nm = playerMap[pid]?.name || pid;
-              if (gs.mode === "blind10") return `${nm} ${(v / 1000).toFixed(2)}秒`;
+              if (gs.mode === "blind10") return `${nm} ${(v / 1000).toFixed(3)}秒`;
               return v < 0 || v >= 99000 ? `${nm} 偷跑淘汰` : `${nm} ${v}ms`;
             })
             .slice(0, 5)
@@ -724,17 +998,19 @@
 
       el.classList.remove("hidden");
       this._splashKind = "final";
+      this._resultSplashOpenedAt = Date.now();
       card.classList.remove("fx-win", "fx-lose", "fx-neutral");
       const iWonTable = realWinIds.includes(myId) && !isCoopFail;
-      const myCheerWon = myCheer && myCheer.status === "won";
-      if (netDelta > 0 || iWonTable || myCheerWon) {
+      const myCheerWon = Boolean(myCheer && myCheer.status === "won");
+      const isVictoryFx = (myPart && iWonTable) || (!myPart && myCheerWon);
+      if (isVictoryFx) {
         window.PartyFX.playTone("win");
         window.PartyFX.launchFireworksShow({ celebration: false, durationMs: 2600 });
       } else if ((myPart && !isPvpTie) || (myCheer && myCheer.status === "lost")) {
         window.PartyFX.playTone("thunder");
         window.PartyFX.launchLightningShow({ durationMs: 1600 });
       }
-      window.PartyFX.haptic(netDelta > 0 ? "heavy" : "medium");
+      window.PartyFX.haptic(isVictoryFx ? "heavy" : "medium");
       // j: 不再 3 秒自動關閉，讓玩家看完自己按關閉！
       clearTimeout(this._resultSplashTimer);
     },
@@ -743,8 +1019,14 @@
       const isFirst = typeof opts === "boolean" ? opts : Boolean(opts?.isFirst);
       const isBackground = typeof opts === "object" && Boolean(opts?.background);
       if (this._fetching) {
-        this._pendingRefresh = true;
-        this._pendingBg = Boolean(this._pendingBg && isBackground);
+        if (!this._pendingRefresh) {
+          this._pendingRefresh = true;
+          this._pendingBg = isBackground;
+          this._pendingFirst = isFirst;
+        } else {
+          this._pendingBg = Boolean(this._pendingBg && isBackground);
+          this._pendingFirst = Boolean(this._pendingFirst || isFirst);
+        }
         return await new Promise((res) => {
           (this._pendingWaiters = this._pendingWaiters || []).push(res);
         });
@@ -797,10 +1079,7 @@
             cfgMap.schedule && cfgMap.schedule.length
               ? cfgMap.schedule
               : [...CFG.DEFAULT_SCHEDULE],
-          questionBanks: {
-            ...window.DEFAULT_QUESTION_BANKS,
-            ...(cfgMap.question_banks || {}),
-          },
+          questionBanks: this.resolveQuestionBanks(cfgMap.question_banks),
           players: players || [],
           ledger: ledger || [],
           missions: missions || [],
@@ -813,13 +1092,43 @@
           badgesAwarded: badgesAwarded || [],
         };
 
-        if (isFirst) {
-          this.isGmUnlocked = Boolean(
-            slotPrefix
-              ? sessionStorage.getItem(`${slotPrefix}gm`)
-              : localStorage.getItem("nye_party_gm")
-          );
-          const initMyId = getSavedPlayerId();
+        const curResetNonce = Number(this.data.globalCfg?.resetNonce) || 0;
+        const resetTriggered =
+          this.initializedOnce &&
+          curResetNonce > 0 &&
+          curResetNonce !== (this._lastResetNonce || 0);
+        if (resetTriggered) {
+          this.resetLocalNotificationCaches();
+          this._primedForPlayerId = "";
+          this._lastResetNonce = curResetNonce;
+        }
+
+        // 每次同步皆核對 GM 通行碼版本：若 GM 在其他手機改密碼，本機舊解鎖立即自動撤銷回鎖定狀態！
+        const storedGmTok = slotPrefix
+          ? sessionStorage.getItem(`${slotPrefix}gm`)
+          : localStorage.getItem("nye_party_gm");
+        const curGmPinVer = Number(this.data.globalCfg?.gmPinVersion) || 1;
+        if (storedGmTok) {
+          const tokVer = Number(storedGmTok) || 1;
+          if (!this._rotatingGmPin && curGmPinVer > 1 && tokVer !== curGmPinVer) {
+            this.isGmUnlocked = false;
+            if (slotPrefix) sessionStorage.setItem(`${slotPrefix}gm`, "");
+            else localStorage.setItem("nye_party_gm", "");
+            if (this.tab === "gm") this.tab = "stage";
+            if (this.initializedOnce) {
+              this.toast("🔐 主辦人通行碼已變更，請使用新通行碼重新解鎖！");
+            }
+          } else {
+            this.isGmUnlocked = true;
+          }
+        } else {
+          this.isGmUnlocked = false;
+        }
+
+        const curSavedIdForPrime = getSavedPlayerId();
+        const needsPlayerPrime = Boolean(curSavedIdForPrime && this._primedForPlayerId !== curSavedIdForPrime);
+        if (isFirst || resetTriggered || !this.initializedOnce || needsPlayerPrime) {
+          const initMyId = curSavedIdForPrime;
           (this.data.tables || []).forEach((t) => {
             this.seenTableIds.add(t.id);
             if (t.game_state?.lastNudgeAt && initMyId) {
@@ -828,12 +1137,13 @@
             if (t.status === "finished") this.shownResultSplashIds.add(t.id);
           });
           (this.data.claims || []).forEach((c) => {
-            this.seenClaimIds.add(c.id);
+            this.seenClaimIds.add(this.claimNotifKey(c));
             if (c.applicant_id === initMyId && c.status === "approved") {
               this.seenApprovedMyClaimIds.add(c.id);
             }
           });
           (this.data.themeSessions || []).forEach((s) => this.seenThemeSessionIds.add(s.id));
+          if (needsPlayerPrime) this._roundFxPrimed = false;
           this.detectRoundResultFx(initMyId);
           this.lastKnownCeremonyStage = Number(this.data.globalCfg?.ceremonyStage) || 1;
           const effInit = window.PartyEngine.getEffectiveNowMs(
@@ -846,14 +1156,22 @@
             effInit
           );
           this.lastKnownScene = sc.scene;
+          this.lastKnownSlotId = sc.activeSlot?.id || "";
+          this._lastResetNonce = curResetNonce;
+          this._primedForPlayerId = initMyId || "";
           this.initializedOnce = true;
+          if (!isFirst && this._pendingTapPayload) {
+            const pendTap = this._pendingTapPayload;
+            this._pendingTapPayload = null;
+            setTimeout(() => this.handleNotificationTap(pendTap), 0);
+          }
         } else {
           this.detectRealtimeNotifications();
         }
 
-        // c: 當 GM 刪除帳號時，立即向雲端確認一次，若真的已刪除則當場無延遲退出回註冊頁重建名字！
+        // c: 當 GM 刪除帳號或清空彩排（含清空帳號）時，立即向雲端確認一次，若真的已刪除則當場無延遲退出回註冊頁重建名字（排除正在進行中的自助註銷避免提前踢出）！
         const myIdCheck = getSavedPlayerId();
-        if (myIdCheck && (this.data.players || []).length > 0) {
+        if (myIdCheck && myIdCheck !== this._selfDeletingPlayerId) {
           const meRowDel = (this.data.players || []).find((p) => p.id === myIdCheck);
           if (!meRowDel) {
             const verifyRows = await window.PartyDB.select(
@@ -861,9 +1179,14 @@
               `id=eq.${encodeURIComponent(myIdCheck)}`,
               { forceNetwork: true }
             ).catch(() => null);
-            if (Array.isArray(verifyRows) && verifyRows.length === 0) {
+            if (Array.isArray(verifyRows) && verifyRows.filter(Boolean).length === 0) {
               this.logoutSwitchAccount();
-              this.toast("🗑️ 此帳號已被 GM 移除，請重新輸入新暱稱建立角色！");
+              this.toast(
+                (this.data.players || []).length === 0
+                  ? "🧹 系統已清空彩排帳號，請重新輸入暱稱登入！"
+                  : "🗑️ 此帳號已被 GM 移除，請重新輸入新暱稱建立角色！"
+              );
+              return;
             }
           }
         }
@@ -873,6 +1196,7 @@
           if (meRow && meRow.bound_device_id && meRow.bound_device_id !== myDev) {
             this.logoutSwitchAccount();
             this.toast("🔒 此角色已綁定在另一台手機上，已自動登出以防重複連線！");
+            return;
           }
         }
 
@@ -886,40 +1210,49 @@
           effNowMs
         );
 
-        // 🏆 若自動排程時間已進入【viewer 終局結算】時段且尚未執行過結算，自動執行頒發四大王冠與公開總榜！
+        // 🏆 若自動排程時間已進入【viewer 終局結算】時段且尚未執行過結算，自動執行頒發四大王冠與公開總榜（內建原子鎖＋30秒超時接管防 16 人搶發或斷網卡死）！
+        const settlingStale =
+          this.data.globalCfg.seasonStatus === "settling" &&
+          window.PartyDB.serverNowMs - (Number(this.data.globalCfg.settlingAt) || 0) > 30000;
         if (
           curSceneInfo.scene === "viewer" &&
           this.data.globalCfg.seasonStatus !== "settled" &&
+          (this.data.globalCfg.seasonStatus !== "settling" || settlingStale) &&
           (this.data.players || []).length > 0 &&
           !this._autoSettling
         ) {
           this._autoSettling = true;
           try {
-            await window.PartyEngine.executeFinalSettlement(this.getContext());
-            const [freshCfg, freshLedger, freshBadges] = await Promise.all([
-              window.PartyDB.select("config"),
-              window.PartyDB.select("ledger", "order=created_at.desc"),
-              window.PartyDB.select("badges_awarded", "order=created_at.desc"),
-            ]);
-            const fMap = {};
-            (freshCfg || []).forEach((r) => (fMap[r.key] = r.value));
-            this.data.globalCfg = { ...CFG.DEFAULTS, ...(fMap.global || {}) };
-            this.data.ledger = freshLedger || [];
-            this.data.badgesAwarded = freshBadges || [];
+            const settleRes = await window.PartyEngine.executeFinalSettlement(this.getContext());
+            // 僅實際搶到原子鎖執行結算的那 1 台才重撈最新帳本；其餘 15 台由 SSE 自動同步，省下 15 倍全帳本流量！
+            if (settleRes?.settled) {
+              const [freshCfg, freshLedger, freshBadges] = await Promise.all([
+                window.PartyDB.select("config", ""),
+                window.PartyDB.select("ledger", "order=created_at.desc"),
+                window.PartyDB.select("badges_awarded", "order=created_at.desc"),
+              ]);
+              const fMap = {};
+              (freshCfg || []).forEach((r) => (fMap[r.key] = r.value));
+              this.data.globalCfg = { ...CFG.DEFAULTS, ...(fMap.global || {}) };
+              this.data.ledger = freshLedger || [];
+              this.data.badgesAwarded = freshBadges || [];
+            }
           } finally {
             this._autoSettling = false;
           }
         }
 
-        // 若目前場景已進入正式活動（非 pre_event 開賽前準備），自動確保所有已報到玩家皆有初始 300 PT、當日任務與秘密大腿配對！
+        // 若目前場景已進入正式活動（非 pre_event 開賽前準備），原子補發報到積分、今日任務與秘密大腿（防 19:00 16 人搶寫＋絕不重洗既有玩家大腿！）
         const isLiveEvent =
-          curSceneInfo.scene !== "pre_event" && curSceneInfo.scene !== "viewer";
+          curSceneInfo.scene !== "pre_event" &&
+          curSceneInfo.scene !== "pre_checkin" &&
+          curSceneInfo.scene !== "viewer";
 
         if (isLiveEvent && (this.data.players || []).length > 0 && !this._ensuringActive) {
           this._ensuringActive = true;
           try {
             let changed = false;
-            const dayKey = this.data.globalCfg.activeDayKey || "2026-12-31";
+            const dayKey = this.getEffectiveDayKey();
             const initPts = Number(this.data.globalCfg.initialPoints ?? 100);
             const existingInitIds = new Set(
               (this.data.ledger || [])
@@ -928,7 +1261,14 @@
             );
             const existingMissionIds = new Set((this.data.missions || []).map((m) => m.id));
 
-            for (const p of this.data.players) {
+            // 1. 初始積分與今日任務：一般手機只補齊自己的帳號，未登入畫面絕不代寫他人資料（防刪帳期間重建孤兒列），僅已解鎖 GM 可補齊全場缺漏
+            const myIdForInit = getSavedPlayerId();
+            const playersToInit = this.isGmUnlocked
+              ? this.data.players
+              : myIdForInit
+              ? this.data.players.filter((p) => p.id === myIdForInit)
+              : [];
+            for (const p of playersToInit) {
               if (!existingInitIds.has(`init_300_${p.id}`)) {
                 await window.PartyDB.upsert(
                   "ledger",
@@ -938,7 +1278,7 @@
                       player_id: p.id,
                       delta: initPts,
                       category: "initial",
-                      reason: "🎉 跨年英雄紀元開賽初始基金",
+                      reason: `🎉 《${this.data.globalCfg.eventTitle || "跨年英雄紀元"}》報到紀念榮譽分`,
                       day_key: dayKey,
                     },
                   ],
@@ -948,9 +1288,18 @@
               }
               const mid = `${p.id}_${dayKey}`;
               if (!existingMissionIds.has(mid)) {
+                const completedCardIds = (this.data.claims || [])
+                  .filter(
+                    (c) =>
+                      c.applicant_id === p.id &&
+                      c.claim_type === "hidden_mission" &&
+                      c.mission_card_id &&
+                      c.status !== "rejected"
+                  )
+                  .map((c) => c.mission_card_id);
                 const cards = window.PartyEngine.drawMissionCards(
                   this.data.questionBanks,
-                  [],
+                  completedCardIds,
                   3
                 );
                 await window.PartyDB.upsert(
@@ -971,29 +1320,172 @@
               }
             }
 
-            if (
+            // 2. 秘密大腿配對（3 態 CAS 鎖 idle -> assigning -> done 防 19:00 16 人搶寫破壞雙環平衡 ＋ 遲到者獨立補抽絕不動既有玩家大腿！）
+            const needThighWork =
               this.data.players.length >= 2 &&
-              this.data.players.some((p) => !p.thigh_id)
-            ) {
-              const pairs = window.PartyEngine.generateBalancedThighPairs(
-                this.data.players.map((p) => p.id)
-              );
-              for (const p of this.data.players) {
-                const pr = pairs[p.id] || { thigh_id: null, second_thigh_id: null };
-                await window.PartyDB.update("players", `id=eq.${encodeURIComponent(p.id)}`, {
-                  thigh_id: pr.thigh_id,
-                  second_thigh_id: pr.second_thigh_id,
+              (this.data.players.some((p) => !p.thigh_id) ||
+                (this.data.players.length >= 3 &&
+                  this.data.players.some((p) => p.thigh_id && !p.second_thigh_id)));
+
+            if (needThighWork) {
+              const nowSrvMs = window.PartyDB.serverNowMs;
+              const initState =
+                this.data.globalCfg.thighsInitState ||
+                (this.data.globalCfg.thighsInitialized ? "done" : "idle");
+              const initStale =
+                initState === "assigning" &&
+                nowSrvMs - (Number(this.data.globalCfg.thighsInitAt) || 0) > 30000;
+              const anyAlreadyHasThigh = this.data.players.some((p) => Boolean(p.thigh_id));
+
+              if ((initState === "idle" || initStale) && !anyAlreadyHasThigh) {
+                const claimTx = await window.PartyDB.transactRow("config", "global", (cur) => {
+                  const curVal = (cur && cur.value) || this.data.globalCfg || CFG.DEFAULTS;
+                  const curSt = curVal.thighsInitState || (curVal.thighsInitialized ? "done" : "idle");
+                  if (curSt === "done" || curVal.thighsInitialized) return undefined;
+                  if (curSt === "assigning" && nowSrvMs - (Number(curVal.thighsInitAt) || 0) <= 30000) {
+                    return undefined;
+                  }
+                  return {
+                    key: "global",
+                    value: {
+                      ...CFG.DEFAULTS,
+                      ...curVal,
+                      thighsInitState: "assigning",
+                      thighsInitAt: nowSrvMs,
+                      thighsInitialized: false,
+                    },
+                  };
                 });
+                if (claimTx.committed) {
+                  let assignedDone = false;
+                  try {
+                    const freshPs =
+                      (await window.PartyDB.select("players", "order=joined_at.asc", {
+                        forceNetwork: true,
+                      }).catch(() => null)) || this.data.players;
+                    if (freshPs.length >= 2 && !freshPs.some((p) => Boolean(p.thigh_id))) {
+                      const pairs = window.PartyEngine.generateBalancedThighPairs(
+                        freshPs.map((p) => p.id)
+                      );
+                      await Promise.all(
+                        freshPs.map((p) => {
+                          const pr = pairs[p.id] || { thigh_id: null, second_thigh_id: null };
+                          return window.PartyDB.transactRow("players", p.id, (cur) => {
+                            if (!cur || cur.thigh_id) return undefined;
+                            cur.thigh_id = pr.thigh_id;
+                            cur.second_thigh_id = pr.second_thigh_id;
+                            return cur;
+                          });
+                        })
+                      );
+                      assignedDone = true;
+                      changed = true;
+                    } else if (freshPs.some((p) => Boolean(p.thigh_id))) {
+                      assignedDone = true;
+                    }
+                  } finally {
+                    await window.PartyDB.transactRow("config", "global", (cur) => {
+                      const curVal = (cur && cur.value) || this.data.globalCfg || CFG.DEFAULTS;
+                      return {
+                        key: "global",
+                        value: {
+                          ...CFG.DEFAULTS,
+                          ...curVal,
+                          thighsInitState: assignedDone ? "done" : "idle",
+                          thighsInitialized: assignedDone ? true : Boolean(curVal.thighsInitialized),
+                          thighsInitAt: 0,
+                        },
+                      };
+                    }).catch(() => {});
+                  }
+                }
+              } else if (initState === "done" || (anyAlreadyHasThigh && (initState !== "assigning" || initStale))) {
+                // 一般非 GM 手機先以本地狀態確認「自己」是否真的缺大腿，避免 15 支手機因單一遲到者而每次 SSE 都重抓整張 players（含頭貼）！
+                const localMe = myIdForInit
+                  ? (this.data.players || []).find((p) => p.id === myIdForInit)
+                  : null;
+                const localMeNeedsThigh = Boolean(
+                  localMe &&
+                    (!localMe.thigh_id ||
+                      (this.data.players.length >= 3 && localMe.thigh_id && !localMe.second_thigh_id))
+                );
+                if (this.isGmUnlocked || initStale || localMeNeedsThigh) {
+                  // 嚴禁在 initState === "assigning" 未逾時時闖入遲到分支！僅在初次雙環已完成（或逾時崩潰殘留）後才替遲到者獨立補抽
+                  const freshPs =
+                    (await window.PartyDB.select("players", "order=joined_at.asc", {
+                      forceNetwork: true,
+                    }).catch(() => null)) || this.data.players;
+                  const targets = freshPs.filter(
+                    (p) =>
+                      !p.thigh_id || (freshPs.length >= 3 && p.thigh_id && !p.second_thigh_id)
+                  );
+                  // 一般非 GM 手機只補抽自己的帳號（避免 16 支手機同時搶補第 17 位遲到者）；GM 或逾時自癒才補齊全體缺漏
+                  const myFirstTargets =
+                    myIdForInit && !this.isGmUnlocked && !initStale
+                      ? targets.filter((p) => p.id === myIdForInit)
+                      : targets;
+                  for (const p of myFirstTargets) {
+                    const pr = window.PartyEngine.assignSingleLatecomerThighs(
+                      p.id,
+                      freshPs,
+                      p.thigh_id || null
+                    );
+                    const txP = await window.PartyDB.transactRow("players", p.id, (cur) => {
+                      if (!cur) return undefined;
+                      let dirty = false;
+                      if (!cur.thigh_id && pr.thigh_id) {
+                        const candidate =
+                          pr.thigh_id !== cur.second_thigh_id ? pr.thigh_id : pr.second_thigh_id;
+                        if (candidate && candidate !== cur.second_thigh_id) {
+                          cur.thigh_id = candidate;
+                          dirty = true;
+                        }
+                      }
+                      if (!cur.second_thigh_id && pr.second_thigh_id && pr.second_thigh_id !== cur.thigh_id) {
+                        cur.second_thigh_id = pr.second_thigh_id;
+                        dirty = true;
+                      }
+                      return dirty ? cur : undefined;
+                    });
+                    if (txP.committed && txP.snapshot) {
+                      const idx = freshPs.findIndex((x) => x.id === p.id);
+                      if (idx >= 0) freshPs[idx] = txP.snapshot;
+                      changed = true;
+                    }
+                  }
+                  if (initStale) {
+                    await window.PartyDB.transactRow("config", "global", (cur) => {
+                      const curVal = (cur && cur.value) || this.data.globalCfg || CFG.DEFAULTS;
+                      return {
+                        key: "global",
+                        value: {
+                          ...CFG.DEFAULTS,
+                          ...curVal,
+                          thighsInitState: "done",
+                          thighsInitialized: true,
+                          thighsInitAt: 0,
+                        },
+                      };
+                    }).catch(() => {});
+                    changed = true;
+                  }
+                }
               }
-              changed = true;
             }
 
             if (changed) {
-              const [freshPlayers, freshLedger, freshMissions] = await Promise.all([
+              // 剛寫入的任務／報到分／大腿皆已即時回寫本地快取，直接讀快取同步 state 免重複下載 4 整張表省流量！
+              const [freshCfg, freshPlayers, freshLedger, freshMissions] = await Promise.all([
+                window.PartyDB.select("config", ""),
                 window.PartyDB.select("players", "order=joined_at.asc"),
                 window.PartyDB.select("ledger", "order=created_at.desc"),
-                window.PartyDB.select("missions"),
+                window.PartyDB.select("missions", ""),
               ]);
+              const fCfgMap = {};
+              (freshCfg || []).forEach((r) => (fCfgMap[r.key] = r.value));
+              if (fCfgMap.global) {
+                this.data.globalCfg = { ...CFG.DEFAULTS, ...fCfgMap.global };
+              }
               this.data.players = freshPlayers || [];
               this.data.ledger = freshLedger || [];
               this.data.missions = freshMissions || [];
@@ -1003,12 +1495,13 @@
           }
         }
 
-        // ☀️ 自動檢查每日早上 08:00 跨日刷新（自動重置 3 次參賽/應援預測額度 + 低於 300 PT 自動補滿 + 發新任務）
+        // ☀️ 自動檢查每日早上 08:00 跨日刷新（雙向與模擬時間對齊 activeDayKey，自動重置每日參賽/預測/互助/早起額度 + 發新任務）
         const myId = getSavedPlayerId();
         if (
           myId &&
           isLiveEvent &&
           this.data.globalCfg.seasonStatus !== "settled" &&
+          this.data.globalCfg.seasonStatus !== "settling" &&
           !this.data.globalCfg.manualDayOverride &&
           !this._advancingDay
         ) {
@@ -1018,10 +1511,13 @@
             this.data.globalCfg
           );
           const curDay = this.data.globalCfg.activeDayKey || natDay;
-          if (natDay > curDay) {
+          if (natDay !== curDay) {
             this._advancingDay = true;
             try {
-              await window.PartyEngine.executeDailyMorningRefresh(natDay, this.data, { manual: false });
+              await window.PartyEngine.executeDailyMorningRefresh(natDay, this.data, {
+                manual: false,
+                forceSyncDay: true,
+              });
               const [freshCfg, freshLedger, freshMissions] = await Promise.all([
                 window.PartyDB.select("config"),
                 window.PartyDB.select("ledger", "order=created_at.desc"),
@@ -1039,8 +1535,11 @@
         }
 
         // 自動檢查即時里程碑徽章，若有新解鎖立即重抓最新存摺與徽章確保零延遲顯示
-        if (myId && isLiveEvent && this.data.globalCfg.seasonStatus !== "settled") {
-          const newlyAwarded = await window.PartyEngine.evaluateRealtimeAutoBadges(this.data);
+        if (myId && isLiveEvent && this.data.globalCfg.seasonStatus !== "settled" && this.data.globalCfg.seasonStatus !== "settling") {
+          const newlyAwarded = await window.PartyEngine.evaluateRealtimeAutoBadges(
+            this.data,
+            this.getEffectiveDayKey()
+          );
           if (newlyAwarded) {
             const [freshLedger, freshBadges] = await Promise.all([
               window.PartyDB.select("ledger", "order=created_at.desc"),
@@ -1055,13 +1554,7 @@
         // 但若焦點在對戰室內的回合輸入框（如 #bomb-val-...），絕不阻擋回合刷新以免卡死畫面！
         const activeEl = document.activeElement;
         const inRoomInput = Boolean(activeEl && activeEl.closest && activeEl.closest("#game-room-overlay"));
-        const isTyping =
-          isBackground &&
-          !inRoomInput &&
-          activeEl &&
-          (activeEl.tagName === "INPUT" ||
-            activeEl.tagName === "TEXTAREA" ||
-            activeEl.tagName === "SELECT");
+        const isTyping = isBackground && !inRoomInput && this.isFormTypingEl(activeEl);
         this.dbConnectError = "";
         if (!myId && isBackground) {
           const nextRosterSig = (this.data.players || []).map((p) => `${p.id}:${p.name}`).join("|");
@@ -1072,31 +1565,8 @@
           if (isTyping) return;
         }
         if (isTyping) {
-          // 正在打字：先暫緩重繪。離開輸入框時延遲檢查，若手指是「換到下一格輸入框」就完全不重繪，
-          // 避免整頁 DOM 被重建吃掉第一次點擊（新年願望欄位要點兩次的根因）！
-          if (!activeEl._deferHooked) {
-            activeEl._deferHooked = true;
-            activeEl.addEventListener(
-              "blur",
-              () => {
-                activeEl._deferHooked = false;
-                setTimeout(() => {
-                  const nowActive = document.activeElement;
-                  const stillTyping =
-                    nowActive &&
-                    (nowActive.tagName === "INPUT" ||
-                      nowActive.tagName === "TEXTAREA" ||
-                      nowActive.tagName === "SELECT");
-                  if (stillTyping) {
-                    this._renderPendingAfterTyping = true;
-                    return;
-                  }
-                  if (getSavedPlayerId()) this.render();
-                }, 260);
-              },
-              { once: true }
-            );
-          }
+          // 正在打字：先暫緩重繪。離開輸入框時延遲檢查；若切去下一格輸入框，將 blur 監聽無縫接棒至新欄位，確保所有輸入結束後不漏重繪！
+          this.deferRenderUntilBlur(activeEl);
         } else {
           this._renderPendingAfterTyping = false;
           this.render();
@@ -1109,11 +1579,13 @@
         this._fetching = false;
         if (this._pendingRefresh) {
           const bg = Boolean(this._pendingBg);
+          const wasFirst = Boolean(this._pendingFirst);
           const waiters = this._pendingWaiters ? [...this._pendingWaiters] : [];
           this._pendingWaiters = [];
           this._pendingRefresh = false;
           this._pendingBg = true;
-          await this.refreshAll({ isFirst: false, background: bg });
+          this._pendingFirst = false;
+          await this.refreshAll({ isFirst: wasFirst, background: bg });
           waiters.forEach((fn) => fn());
         } else if (this._pendingWaiters && this._pendingWaiters.length > 0) {
           const waiters = [...this._pendingWaiters];
@@ -1135,11 +1607,13 @@
       card.classList.remove("fx-win", "fx-lose", "fx-neutral");
       card.classList.add(kind === "win" ? "fx-win" : kind === "lose" ? "fx-lose" : "fx-neutral");
       card.innerHTML = `
-        <div class="round-fx-icon">${icon}</div>
-        <h3 class="round-fx-title">${esc(title)}</h3>
-        ${detail ? `<div class="round-fx-detail">${esc(detail)}</div>` : ""}
-        <div class="muted-xs" style="margin-top:8px;">點一下關閉</div>
-        <div class="result-splash-bar" style="animation-duration:${ms}ms;"></div>
+        <div style="cursor:pointer;" onclick="PartyApp.closeResultSplash()">
+          <div class="round-fx-icon">${icon}</div>
+          <h3 class="round-fx-title">${esc(title)}</h3>
+          ${detail ? `<div class="round-fx-detail">${esc(detail)}</div>` : ""}
+          <div class="muted-xs" style="margin-top:8px;">點一下關閉</div>
+          <div class="result-splash-bar" style="animation-duration:${ms}ms;"></div>
+        </div>
       `;
       el.classList.remove("hidden");
       if (kind === "win") {
@@ -1259,16 +1733,42 @@
         }
       }
 
-      // B. 主題遊戲每題／每關開獎
+      // B. 主題遊戲每題／每關開獎（直接從原子提交之 theme_sessions.state 判定勝負得分，杜絕 ledger SSE 晚 150ms 到達導致誤播落敗雷擊！）
       for (const s of this.data.themeSessions || []) {
-        if (!(s.participants || []).includes(myId)) continue;
         const st = s.state || {};
+        if (!(s.participants || []).includes(myId)) {
+          // 預先把尚未加入前就已經開獎／結算的舊關卡記進 _roundFxSeen，避免遲到者剛進房立刻被補發舊關卡假煙火或落敗雷擊！
+          if (s.theme_type === "share_2026_2027" && st.revealed && st.items) {
+            this._roundFxSeen.add(`${s.id}_share_${st.year}_${st.idx || 0}`);
+          } else if (s.theme_type === "poll_minority" && st.revealed) {
+            this._roundFxSeen.add(`${s.id}_poll_${st.roundSeq || 0}`);
+          } else if (s.theme_type === "wavelength" && st.revealed) {
+            this._roundFxSeen.add(`${s.id}_wl_${st.roundSeq || 1}`);
+          } else if (s.theme_type === "undercover" && st.gameOver && st.gameSeq) {
+            this._roundFxSeen.add(`${s.id}_uc_${st.gameSeq}`);
+          } else if (s.theme_type === "physical_6stages" && st.stageWinners) {
+            Object.entries(st.stageWinners)
+              .filter(([, col]) => col === "red" || col === "blue")
+              .forEach(([no]) => this._roundFxSeen.add(`${s.id}_phys_${no}`));
+          } else if (s.theme_type === "find_figurine" && st.half === 3) {
+            this._roundFxSeen.add(`${s.id}_fig_end`);
+          }
+          continue;
+        }
         if (s.theme_type === "share_2026_2027" && st.revealed && st.items) {
           const stepKey = `${st.year}_${st.idx || 0}`;
           const owner = (st.items[st.idx || 0] || {}).ownerId;
+          const histEntry = (Array.isArray(st.roundHistory) ? st.roundHistory : []).find(
+            (h) => h.stepKey === stepKey
+          );
+          const histGuess = histEntry && Array.isArray(histEntry.guesses)
+            ? histEntry.guesses.find((g) => g.playerId === myId)
+            : null;
           const gain =
             owner === myId
               ? 15
+              : histGuess
+              ? Number(histGuess.pts || 0)
               : Number(ledgerById[`share_guess_${s.id}_${stepKey}_${myId}`]?.delta || 0);
           events.push({
             key: `${s.id}_share_${stepKey}`,
@@ -1280,7 +1780,12 @@
           });
         } else if (s.theme_type === "poll_minority" && st.revealed) {
           const stepKey = `poll_${st.roundSeq || 0}`;
-          const hit = ledgerIds.has(`poll_hit_${s.id}_${stepKey}_${myId}`);
+          const histEntry = (Array.isArray(st.roundHistory) ? st.roundHistory : []).find(
+            (h) => h.stepKey === stepKey
+          );
+          const hit = histEntry
+            ? (Array.isArray(histEntry.hitPlayerIds) ? histEntry.hitPlayerIds : []).includes(myId)
+            : ledgerIds.has(`poll_hit_${s.id}_${stepKey}_${myId}`);
           events.push({
             key: `${s.id}_${stepKey}`,
             kind: hit ? "win" : "lose",
@@ -1291,9 +1796,21 @@
           });
         } else if (s.theme_type === "wavelength" && st.revealed) {
           const stepKey = `wl_${st.roundSeq || 1}`;
-          const gain =
-            Number(ledgerById[`wl_guess_${s.id}_${stepKey}_${myId}`]?.delta || 0) +
-            Number(ledgerById[`wl_host_${s.id}_${stepKey}_${myId}`]?.delta || 0);
+          const histEntry = (Array.isArray(st.roundHistory) ? st.roundHistory : []).find(
+            (h) => h.stepKey === stepKey
+          );
+          let gain = 0;
+          if (histEntry) {
+            if (histEntry.presenterId === myId) {
+              gain = Number(histEntry.hostBonus || 0);
+            } else if (Array.isArray(histEntry.guesses)) {
+              gain = Number(histEntry.guesses.find((g) => g.playerId === myId)?.pts || 0);
+            }
+          } else {
+            gain =
+              Number(ledgerById[`wl_guess_${s.id}_${stepKey}_${myId}`]?.delta || 0) +
+              Number(ledgerById[`wl_host_${s.id}_${stepKey}_${myId}`]?.delta || 0);
+          }
           events.push({
             key: `${s.id}_${stepKey}`,
             kind: gain > 0 ? "win" : "lose",
@@ -1303,35 +1820,102 @@
             ms: 2600,
           });
         } else if (s.theme_type === "undercover" && st.gameOver && st.gameSeq) {
-          const gain = Number(ledgerById[`uc_end_${s.id}_${st.gameSeq}_${myId}`]?.delta || 0);
+          if (!st.roles || !st.roles[myId]) continue;
+          const myRole = st.roles[myId]?.type;
+          const gh = (Array.isArray(st.gameHistory) ? st.gameHistory : []).find(
+            (g) => g.gameSeq === st.gameSeq
+          );
+          if (gh?.abortedByDelete) {
+            events.push({
+              key: `${s.id}_uc_${st.gameSeq}`,
+              kind: "neutral",
+              icon: "🛑",
+              title: "本局因玩家離場中止（不計分）",
+              detail: st.lastResultMsg || "請 Host 開啟新一局",
+              ms: 2600,
+            });
+            continue;
+          }
+          const aliveList = gh?.aliveIds || st.aliveIds || [];
+          const isAlive = aliveList.includes(myId);
+          let sideGain = Number(ledgerById[`uc_end_${s.id}_${st.gameSeq}_${myId}`]?.delta || 0);
+          if (gh?.outcome === "civilian_win" && myRole === "civilian") {
+            sideGain = isAlive ? 40 : 20;
+          } else if (gh?.outcome === "spy_win" && (myRole === "spy" || myRole === "blank")) {
+            sideGain = myRole === "blank" ? (isAlive ? 90 : 30) : isAlive ? 70 : 35;
+          }
+          const snipeGain =
+            myRole === "civilian"
+              ? (Array.isArray(st.pendingSnipes) ? st.pendingSnipes : []).filter(
+                  (sn) => sn.voterId === myId
+                ).length * 5
+              : 0;
+          const totalGain = sideGain + snipeGain;
           events.push({
             key: `${s.id}_uc_${st.gameSeq}`,
-            kind: gain > 0 ? "win" : "lose",
-            icon: gain > 0 ? "🎆" : "⚡",
-            title: gain > 0 ? `你的陣營獲勝！+${gain} PT` : "你的陣營落敗…",
+            kind: sideGain > 0 ? "win" : "lose",
+            icon: sideGain > 0 ? "🎆" : "⚡",
+            title:
+              sideGain > 0
+                ? `你的陣營獲勝！+${totalGain} PT${snipeGain > 0 ? `（含識破 +${snipeGain}）` : ""}`
+                : snipeGain > 0
+                ? `你的陣營落敗…（識破內鬼 +${snipeGain} PT）`
+                : "你的陣營落敗…",
             detail: st.lastResultMsg || "",
             ms: 2800,
           });
         } else if (s.theme_type === "physical_6stages" && st.redTeam) {
           const myColor = (st.redTeam || []).includes(myId) ? "red" : (st.blueTeam || []).includes(myId) ? "blue" : "";
-          Object.entries(st.stageWinners || {}).forEach(([no, col]) => {
-            events.push({
-              key: `${s.id}_phys_${no}`,
-              kind: col === myColor ? "win" : "lose",
-              icon: col === myColor ? "🏆" : "⚡",
-              title: col === myColor ? `第 ${no} 關獲勝！全隊 +30 PT` : `第 ${no} 關落敗…`,
-              detail: col === "red" ? "🔴 紅隊拿下本關" : "🔵 藍隊拿下本關",
-              ms: 2600,
+          if (!myColor) continue;
+          // 過濾 Firebase 整數鍵轉陣列可能出現的 0:null，避免幽靈第 0 關與跳關吃彈窗！
+          Object.entries(st.stageWinners || {})
+            .filter(([, col]) => col === "red" || col === "blue")
+            .forEach(([no, col]) => {
+              events.push({
+                key: `${s.id}_phys_${no}`,
+                kind: col === myColor ? "win" : "lose",
+                icon: col === myColor ? "🏆" : "⚡",
+                title: col === myColor ? `第 ${no} 關獲勝！全隊 +30 PT` : `第 ${no} 關落敗…`,
+                detail: col === "red" ? "🔴 紅隊拿下本關" : "🔵 藍隊拿下本關",
+                ms: 2600,
+              });
             });
-          });
         } else if (s.theme_type === "find_figurine" && st.half === 3) {
-          const winTeam = st.winnerBanner && st.winnerBanner.includes("A 隊") ? st.teamA : st.teamB;
-          const won = (winTeam || []).includes(myId);
+          const inA = (st.teamA || []).includes(myId);
+          const inB = (st.teamB || []).includes(myId);
+          if (!inA && !inB) continue;
+          let isWinner = false;
+          if (st.resA && st.resB) {
+            const bothZero = (st.resA.found || 0) === 0 && (st.resB.found || 0) === 0;
+            const isExactTie =
+              !bothZero &&
+              st.resA.found === st.resB.found &&
+              st.resA.elapsedMs === st.resB.elapsedMs;
+            const aWin =
+              !bothZero &&
+              (st.resA.found > st.resB.found ||
+                (st.resA.found === st.resB.found && st.resA.elapsedMs < st.resB.elapsedMs));
+            isWinner = !bothZero && (isExactTie || (aWin && inA) || (!aWin && inB));
+          } else {
+            const won = Boolean(ledgerById[`fig_win_${s.id}_${myId}`]);
+            const partOnly = Boolean(ledgerById[`fig_part_${s.id}_${myId}`]);
+            const fallbackWin =
+              !won &&
+              !partOnly &&
+              Boolean(
+                st.winnerBanner &&
+                  ((st.winnerBanner.includes("A 隊") && inA) ||
+                    (st.winnerBanner.includes("B 隊") && inB) ||
+                    st.winnerBanner.includes("平手") ||
+                    st.winnerBanner.includes("並列第 1"))
+              );
+            isWinner = won || fallbackWin;
+          }
           events.push({
             key: `${s.id}_fig_end`,
-            kind: won ? "win" : "lose",
-            icon: won ? "🔍" : "⚡",
-            title: won ? "你的隊伍獲勝！+100 PT" : "完賽！參與獎 +40 PT",
+            kind: isWinner ? "win" : "lose",
+            icon: isWinner ? "🔍" : "⚡",
+            title: isWinner ? "你的隊伍獲勝！+100 PT" : "完賽！參與獎 +40 PT",
             detail: st.winnerBanner || "",
             ms: 2800,
           });
@@ -1415,7 +1999,10 @@
         if (!this.seenThemeSessionIds.has(s.id)) {
           this.seenThemeSessionIds.add(s.id);
           if (s.status !== "finished" && s.host_id !== myId) {
-            const meta = (window.ThemeGamesUI?.THEME_LIST || []).find((x) => x.id === s.theme_type);
+            const dynList = window.ThemeGamesUI?.getDynamicThemeList
+              ? window.ThemeGamesUI.getDynamicThemeList(this.data.globalCfg)
+              : window.ThemeGamesUI?.THEME_LIST || [];
+            const meta = dynList.find((x) => x.id === s.theme_type);
             window.PartyFX.notify(
               `🎪 主題遊戲【${meta?.name || "團康活動"}】開房囉！`,
               "Host 已開啟主題房間，點此立即前往加入！",
@@ -1439,8 +2026,9 @@
 
       // 2. 有人請我幫忙按見證／當事人認證提醒 ＋ 我申請的任務剛認證通過入帳通知！
       for (const c of this.data.claims || []) {
-        if (!this.seenClaimIds.has(c.id)) {
-          this.seenClaimIds.add(c.id);
+        const ck = this.claimNotifKey(c);
+        if (ck && !this.seenClaimIds.has(ck)) {
+          this.seenClaimIds.add(ck);
           const needMe =
             c.status === "pending" &&
             (c.target_id === myId || (c.witness_ids || []).includes(myId));
@@ -1449,7 +2037,7 @@
             window.PartyFX.notify(
               "🕵️ 收到好友認證請求！",
               `${appPlayer?.name || "朋友"} 請你幫忙確認「${c.title}」，點此直接幫他認證！`,
-              { action: "verify_claim", claimId: c.id }
+              { action: "verify_claim", claimId: c.id, claimKey: ck }
             );
             this.toast(`🕵️ ${appPlayer?.name || "朋友"} 請你確認「${c.title}」！`);
           }
@@ -1487,8 +2075,10 @@
       // 跨過早上 08:00 時自動觸發背景刷新以推進 activeDayKey
       if (
         sc.scene !== "pre_event" &&
+        sc.scene !== "pre_checkin" &&
         sc.scene !== "viewer" &&
         this.data.globalCfg.seasonStatus !== "settled" &&
+        this.data.globalCfg.seasonStatus !== "settling" &&
         !this.data.globalCfg.manualDayOverride &&
         !this._advancingDay
       ) {
@@ -1497,14 +2087,17 @@
           this.data.schedule,
           this.data.globalCfg
         );
-        if (natDay > (this.data.globalCfg.activeDayKey || "2026-12-31")) {
+        if (natDay !== (this.data.globalCfg.activeDayKey || "2026-12-31")) {
           this.refreshAll({ isFirst: false, background: true });
           return;
         }
       }
       const sceneChanged = Boolean(this.lastKnownScene && sc.scene !== this.lastKnownScene);
       const labelChanged = Boolean(this.lastKnownSceneLabel && sc.label !== this.lastKnownSceneLabel);
+      const curSlotId = sc.activeSlot?.id || "";
+      const slotChanged = Boolean(this.lastKnownSlotId !== undefined && curSlotId !== this.lastKnownSlotId);
       this.lastKnownSceneLabel = sc.label;
+      this.lastKnownSlotId = curSlotId;
 
       if (sceneChanged) {
         const prev = this.lastKnownScene;
@@ -1514,7 +2107,7 @@
         });
         this.toast(`⏰ 時段切換：${sc.label}`);
         // 若剛從開賽前進入開賽，或剛進入終局結算，立即觸發 refreshAll 執行自動發分／自動結算！
-        if (prev === "pre_event" || sc.scene === "viewer") {
+        if (prev === "pre_event" || prev === "pre_checkin" || sc.scene === "viewer") {
           this.refreshAll({ isFirst: false, background: true });
           return;
         }
@@ -1522,13 +2115,23 @@
         this.lastKnownScene = sc.scene;
       }
 
-      // 只有真正發生排程時段／標題切換時才主動重繪整頁，平時絕不每 5 秒無故重建 DOM 影響操作！
-      if (!skipRender && (sceneChanged || labelChanged)) {
-        const activeTag = document.activeElement?.tagName;
-        if (activeTag !== "INPUT" && activeTag !== "TEXTAREA" && activeTag !== "SELECT") {
+      // 只有真正發生排程時段／標題切換（包含連續兩個相同 scene 的不同排程段如 20:30→22:00）才主動重繪整頁！
+      if (!skipRender && (sceneChanged || labelChanged || slotChanged)) {
+        if (!this.isFormTypingEl(document.activeElement)) {
           this.render();
+        } else {
+          this.deferRenderUntilBlur(document.activeElement);
         }
       }
+    },
+
+    // m: 統一取得與模擬時鐘 100% 同步的活動日（避免任務日期、遊戲額度日期與模擬時鐘不一致！）
+    getEffectiveDayKey(ctx = null) {
+      const g = { ...CFG.DEFAULTS, ...(ctx?.globalCfg || this.data.globalCfg || {}) };
+      if (g.manualDayOverride && g.activeDayKey) return g.activeDayKey;
+      const effNow = window.PartyEngine.getEffectiveNowMs(g, window.PartyDB.serverNowMs);
+      const sched = ctx?.schedule || this.data.schedule;
+      return window.PartyEngine.computeNaturalPartyDayKey(effNow, sched, g) || g.activeDayKey || "2026-12-31";
     },
 
     getContext() {
@@ -1589,9 +2192,9 @@
           savedDrafts[el.id] = el.value;
         }
       });
-      const openDetailsIdx = [];
+      const detailsStateMap = {};
       root.querySelectorAll("details").forEach((d, idx) => {
-        if (d.open) openDetailsIdx.push(idx);
+        detailsStateMap[d.dataset.detailKey || `idx:${idx}`] = Boolean(d.open);
       });
 
       const ctx = this.getContext();
@@ -1620,6 +2223,12 @@
           nextPinEl.value = this.loginDraftPin;
           nextPinEl.dataset.dirty = "1";
         }
+        root.querySelectorAll("details").forEach((d, idx) => {
+          const k = d.dataset.detailKey || `idx:${idx}`;
+          if (Object.prototype.hasOwnProperty.call(detailsStateMap, k)) {
+            d.open = detailsStateMap[k];
+          }
+        });
         if (activeLoginId) {
           document.getElementById(activeLoginId)?.focus();
         }
@@ -1632,13 +2241,25 @@
 
       const gTop = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
       const evTitle = gTop.eventTitle || "跨年英雄紀元";
-      const isPreEvent = ctx.sceneInfo.scene === "pre_event";
-      const pendingForMe = isPreEvent ? [] : this.getPendingClaimsForMe(ctx);
+      const isPreEvent =
+        ctx.sceneInfo.scene === "pre_event" || ctx.sceneInfo.scene === "pre_checkin";
+      const isSeasonLocked =
+        ctx.sceneInfo.scene === "viewer" ||
+        gTop.seasonStatus === "settled" ||
+        gTop.seasonStatus === "settling";
+      const pendingForMe = isPreEvent || isSeasonLocked ? [] : this.getPendingClaimsForMe(ctx);
       const badgeDot = pendingForMe.length > 0 ? `<span class="nav-dot">${pendingForMe.length}</span>` : "";
       const myScore = ctx.scoreboard.byId[ctx.me.id]?.baseScore || 0;
       const myPtBadgeHtml = isPreEvent
         ? ""
         : `<span class="top-my-pt" title="點擊查看個人積分存摺" onclick="PartyApp.switchTab('dashboard')">💰 ${esc(window.PartyEngine.fmtPt(myScore))} PT</span>`;
+      const isPartySceneNow =
+        ctx.sceneInfo.scene === "party" || ctx.sceneInfo.scene === "happy_hour";
+      const myActiveTbl =
+        isPartySceneNow && window.PartyGamesUI?.getMyActiveTable
+          ? window.PartyGamesUI.getMyActiveTable(ctx.me.id, ctx.tables || [])
+          : null;
+      const showGlobalReturnBar = Boolean(myActiveTbl && this.tab !== "stage");
 
       const nextMainHtml = `
         <header class="top-bar">
@@ -1646,10 +2267,21 @@
             <span class="brand-logo">🥂 ${esc(evTitle)}</span>
             <div class="top-status-group">
               ${myPtBadgeHtml}
-              <span class="scene-indicator sc-${ctx.sceneInfo.scene}">${esc(ctx.sceneInfo.label)}</span>
+              <span class="scene-indicator sc-${ctx.sceneInfo.scene}">${esc(ctx.sceneInfo.shortLabel || ctx.sceneInfo.label)}</span>
             </div>
           </div>
         </header>
+
+        ${
+          showGlobalReturnBar
+            ? `<div class="global-return-bar-wrap">
+                 <button type="button" class="active-room-return-bar global-return-pill" onclick="PartyGamesUI.openRoomWindow('${escJsAttr(myActiveTbl.id)}')">
+                   <span class="global-return-txt">🎮 進行中：【${esc(myActiveTbl.title)}】</span>
+                   <span class="global-return-cta">秒回房間 ▸</span>
+                 </button>
+               </div>`
+            : ""
+        }
 
         ${pendingForMe.length > 0 ? this.renderPendingApprovalsBanner(pendingForMe, ctx) : ""}
 
@@ -1673,17 +2305,23 @@
             <span>個人主頁</span>
           </button>
           <button class="nav-item ${this.tab === "gm" ? "active" : ""}" onclick="PartyApp.onClickHostTab()">
-            <span class="nav-icon">👑</span>
-            <span>主辦人</span>
+            <span class="nav-icon">🎛️</span>
+            <span>控場</span>
           </button>
         </nav>
       `;
 
       // ⚡ Dirty-Check：畫面內容完全沒變時跳過整頁 innerHTML 重建（減少頭貼重解碼、避免點擊被吃掉）
       if (this._lastMainHtml === nextMainHtml && this._lastRenderedTab === this.tab && root.firstElementChild) {
+        if (this._forceCloseDetailKey) {
+          const targetDet = root.querySelector(`details[data-detail-key="${this._forceCloseDetailKey}"]`);
+          if (targetDet) targetDet.open = false;
+          this._forceCloseDetailKey = "";
+        }
         if (window.PartyGamesUI && window.PartyGamesUI.syncRoomOverlay) {
           window.PartyGamesUI.syncRoomOverlay(ctx);
         }
+        this.syncKbdOpenState();
         return;
       }
       const activeIdBefore = document.activeElement?.id || "";
@@ -1698,12 +2336,25 @@
       this._lastMainHtml = nextMainHtml;
       root.innerHTML = nextMainHtml;
 
-      // 還原使用者剛展開的手風琴、內部清單捲軸、主畫面捲軸、勾選框與未送出草稿欄位（結算或背景同步絕不亂跳捲軸或吃掉勾勾！）
-      if (this._lastRenderedTab === this.tab) {
+      // 還原使用者剛展開的手風琴（若切換場景則清除舊場景摺疊記憶，讓 Rest 隱藏任務等預設展開生效！）
+      const curSceneRendered = ctx.sceneInfo.scene;
+      const sameTabAndScene =
+        this._lastRenderedTab === this.tab &&
+        (this.tab !== "stage" || this._lastRenderedStageScene === curSceneRendered);
+      if (this.tab === "stage") this._lastRenderedStageScene = curSceneRendered;
+      if (sameTabAndScene) {
         const newDetails = root.querySelectorAll("details");
-        openDetailsIdx.forEach((idx) => {
-          if (newDetails[idx]) newDetails[idx].open = true;
+        newDetails.forEach((d, idx) => {
+          const k = d.dataset.detailKey || `idx:${idx}`;
+          if (this._forceCloseDetailKey && k === this._forceCloseDetailKey) {
+            d.open = false;
+            return;
+          }
+          if (Object.prototype.hasOwnProperty.call(detailsStateMap, k)) {
+            d.open = detailsStateMap[k];
+          }
         });
+        this._forceCloseDetailKey = "";
         root.querySelectorAll(SCROLL_KEEP_SELECTOR).forEach((el, idx) => {
           const saved = savedListScrolls[scrollKeyOf(el, idx)];
           if (saved) {
@@ -1742,6 +2393,7 @@
       if (window.PartyGamesUI && window.PartyGamesUI.syncRoomOverlay) {
         window.PartyGamesUI.syncRoomOverlay(ctx);
       }
+      this.syncKbdOpenState();
     },
 
     // ==================== 登入／註冊 Onboarding（支援自行上傳照片 + 角色手機綁定鎖！） ====================
@@ -1753,7 +2405,6 @@
         ctx.schedule,
         ctx.globalCfg
       );
-      const joinPinHint = ctx.globalCfg?.partyJoinPin || "1234";
       const evTitle = ctx.globalCfg?.eventTitle || "跨年英雄紀元";
 
       return `
@@ -1762,7 +2413,7 @@
             <div class="eyebrow-tag">🎉 ${esc(dateRangeStr)} 團康派對</div>
             <h1 style="font-size:28px;margin:10px 0 4px;">《${esc(evTitle)}》</h1>
             <p class="muted-sm" style="margin-bottom:14px;">
-              設定個人大頭貼並輸入暱稱與房間通行碼即可加入派對（登入後自動記住本機角色，隨時可於個人主頁管理或刪除帳號）
+              設定頭貼、暱稱與房間通行碼即可加入（自動記住本機角色）
             </p>
 
             ${
@@ -1804,21 +2455,15 @@
                 <input type="text" id="login-name" class="input-dark" maxlength="16" value="${esc(this.loginDraftName || "")}" oninput="PartyApp.loginDraftName=this.value" onchange="PartyApp.loginDraftName=this.value" placeholder="例如：Kerker / 小明">
               </div>
               <div>
-                <label class="sub-label">房間通行碼 Room Code（請輸入主辦人提供的 4 碼通行碼）</label>
+                <label class="sub-label">房間通行碼（請輸入主辦人提供的 4 碼通行碼）</label>
                 <div style="display:flex;gap:8px;align-items:center;">
-                  <input type="${this.showLoginPin ? "text" : "password"}" inputmode="numeric" id="login-pin" class="input-dark" style="flex:1;" maxlength="8" value="${esc(this.loginDraftPin || "")}" oninput="PartyApp.loginDraftPin=this.value" onchange="PartyApp.loginDraftPin=this.value" placeholder="請輸入房間通行碼" onkeydown="if(event.key==='Enter') PartyApp.submitLogin()">
+                  <input type="${this.showLoginPin ? "text" : "password"}" id="login-pin" class="input-dark" style="flex:1;" maxlength="8" value="${esc(this.loginDraftPin || "")}" oninput="PartyApp.loginDraftPin=this.value" onchange="PartyApp.loginDraftPin=this.value" placeholder="請輸入房間通行碼" onkeydown="if(event.key==='Enter') PartyApp.submitLogin()">
                   <button type="button" class="btn btn-secondary btn-sm" style="flex-shrink:0;padding:10px 12px;" onclick="PartyApp.toggleLoginPinVisibility()">
                     ${this.showLoginPin ? "🙈 隱藏" : "👁️ 顯示"}
                   </button>
                 </div>
                 <div class="muted-xs" style="margin-top:3px;">※ 此為同房間統一通行碼，並非個人帳號密碼。</div>
               </div>
-              <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin:8px 0 4px;text-align:left;font-size:12.5px;line-height:1.5;color:#cbd5e1;">
-                <input type="checkbox" id="login-eula-chk" ${this.eulaAccepted ? "checked" : ""}
-                  onchange="PartyApp.eulaAccepted = this.checked"
-                  style="margin-top:3px;width:17px;height:17px;flex-shrink:0;accent-color:#fbbf24;">
-                <span>我已閱讀並同意 <a href="#" onclick="PartyApp.openPrivacyModal(); return false;" style="color:#38bdf8;text-decoration:underline;font-weight:700;">《服務條款（EULA）與隱私權政策》</a>，承諾遵守友善聚會守則（對不當、冒犯性或違法圖文採取零容忍原則）。</span>
-              </label>
               <button class="btn btn-gold" style="width:100%;margin-top:6px;padding:13px;font-size:16px;" onclick="PartyApp.submitLogin()">
                 🚀 進入《${esc(evTitle)}》！
               </button>
@@ -1831,7 +2476,7 @@
                     <div class="part-chips">
                       ${ctx.players
                         .map(
-                          (p) => `<span class="part-chip" style="cursor:pointer;" onclick="PartyApp.loginDraftName='${esc(p.name)}';document.getElementById('login-name').value='${esc(p.name)}'">
+                          (p) => `<span class="part-chip" style="cursor:pointer;" onclick="PartyApp.loginDraftName='${escJsAttr(p.name)}';document.getElementById('login-name').value='${escJsAttr(p.name)}';document.getElementById('login-pin')?.focus()">
                             ${avatarHtml(p, 22)} <span>${esc(p.name)}</span>
                           </span>`
                         )
@@ -1840,11 +2485,6 @@
                   </div>`
                 : ""
             }
-
-            <div class="muted-xs" style="margin-top:16px;padding-top:10px;border-top:1px dashed rgba(148,163,184,0.22);line-height:1.55;text-align:left;">
-              🛡️ <b>純娛樂免費聲明</b>：本 App 所有榮譽積分（PT）均由系統免費正向發放（免門票、不倒扣、無任何金錢交易或獎品兌換）。夥伴牆與問答卡片內建即時隱藏封鎖與檢舉機制。
-              <a href="#" onclick="PartyApp.openPrivacyModal(); return false;" style="color:#38bdf8;text-decoration:underline;margin-left:4px;">檢視完整條款與隱私權政策</a>
-            </div>
           </div>
         </div>
       `;
@@ -1853,10 +2493,8 @@
     syncOnboardingDraftsFromDom() {
       const curN = document.getElementById("login-name");
       const curP = document.getElementById("login-pin");
-      const curE = document.getElementById("login-eula-chk");
       if (curN) this.loginDraftName = curN.value;
       if (curP) this.loginDraftPin = curP.value;
-      if (curE) this.eulaAccepted = curE.checked;
     },
 
     async handleLoginAvatarUpload(inputEl) {
@@ -1871,8 +2509,9 @@
         window.PartyFX.haptic("medium");
         this.toast("✨ 照片大頭貼已準備就緒！");
       } catch (e) {
-        this.toast("照片讀取失敗，請換一張試試！");
+        this.toast((e && e.message) || "照片讀取失敗，請換一張試試！");
       } finally {
+        if (inputEl) inputEl.value = "";
         this.uploadingAvatar = false;
         this.render();
       }
@@ -1948,16 +2587,6 @@
         this.toast("🚫 暱稱包含不雅或違規字詞，請換一個友善的聚會暱稱！");
         return;
       }
-      const eulaEl = document.getElementById("login-eula-chk");
-      const agreed = eulaEl ? Boolean(eulaEl.checked) : Boolean(this.eulaAccepted);
-      if (!agreed) {
-        this.toast("🛡️ 請先勾選同意《服務條款（EULA）與隱私權政策》再進入活動喔！");
-        return;
-      }
-      this.eulaAccepted = true;
-      try {
-        localStorage.setItem("nye_eula_accepted", "1");
-      } catch (_) {}
       if (!pin) {
         this.toast("🔑 請輸入主辦人提供的派對通行 PIN 碼才能登入喔！");
         document.getElementById("login-pin")?.focus();
@@ -2026,6 +2655,8 @@
           this.pendingLoginAvatarUrl = "";
           this.loginDraftName = "";
           this.loginDraftPin = "";
+          this.initializedOnce = false;
+          this._primedForPlayerId = "";
           setSavedPlayerId(existing.id);
           await this.refreshAll(true);
           return;
@@ -2052,6 +2683,8 @@
         let createdNew = false;
         let takenByOtherDevice = false;
         await window.PartyDB.transactRow("players", newId, (cur) => {
+          createdNew = false;
+          takenByOtherDevice = false;
           if (cur) {
             if (g.enforceDeviceLock && cur.bound_device_id && cur.bound_device_id !== myDeviceId) {
               takenByOtherDevice = true;
@@ -2089,8 +2722,13 @@
           this.data.schedule,
           effNow
         );
-        if (createdNew && curSc.scene !== "pre_event" && curSc.scene !== "viewer") {
-          const dayKey = this.data.globalCfg.activeDayKey || "2026-12-31";
+        if (
+          createdNew &&
+          curSc.scene !== "pre_event" &&
+          curSc.scene !== "pre_checkin" &&
+          curSc.scene !== "viewer"
+        ) {
+          const dayKey = this.getEffectiveDayKey();
           await window.PartyDB.upsert(
             "ledger",
             [
@@ -2099,7 +2737,7 @@
                 player_id: newId,
                 delta: Number(this.data.globalCfg.initialPoints ?? 100),
                 category: "initial",
-                reason: "🎉 跨年英雄紀元報到紀念榮譽分",
+                reason: `🎉 《${this.data.globalCfg.eventTitle || "跨年英雄紀元"}》報到紀念榮譽分`,
                 day_key: dayKey,
               },
             ],
@@ -2132,11 +2770,37 @@
 
     logoutSwitchAccount() {
       this.closeResultSplash();
+      clearTimeout(this._thighPeekTimer);
+      const prevRoomId = window.PartyGamesUI?.activeRoomTableId;
+      if (prevRoomId && window.PartyGamesUI?.syncSpectatorPresence) {
+        window.PartyGamesUI.syncSpectatorPresence(prevRoomId, false).catch(() => {});
+      }
+      this.resetLocalNotificationCaches();
+      this._primedForPlayerId = "";
       if (window.PartyGamesUI) {
-        if (window.PartyGamesUI.activeRoomTableId) {
-          window.PartyGamesUI.syncSpectatorPresence(window.PartyGamesUI.activeRoomTableId, false).catch(() => {});
-        }
+        window.PartyGamesUI.stopActiveRoomTimers?.();
+        window.PartyGamesUI.blurOverlayFocus?.();
+        window.PartyGamesUI.closeModal?.();
         window.PartyGamesUI.activeRoomTableId = null;
+        window.PartyGamesUI.minimizedRoomIds?.clear?.();
+        window.PartyGamesUI.dismissedFinishedIds?.clear?.();
+        window.PartyGamesUI.forfeitedTableIds?.clear?.();
+        window.PartyGamesUI.knownMyActiveTableId = null;
+        window.PartyGamesUI.lastAutoOpenedStatus = {};
+        window.PartyGamesUI.finishedRoomShownAt = {};
+        window.PartyGamesUI.localSoulDraft = {};
+        window.PartyGamesUI.editingSoulKey = "";
+        window.PartyGamesUI.localSwitchWinners = {};
+      }
+      if (window.ThemeGamesUI) {
+        window.ThemeGamesUI.localShareOwnerPick = "";
+        window.ThemeGamesUI.localShareFactPick = -1;
+        window.ThemeGamesUI.editingShareStepKey = "";
+        window.ThemeGamesUI._lastShareStepKey = "";
+        window.ThemeGamesUI.checkedFigKeys?.clear?.();
+        window.ThemeGamesUI.editingWlStepKey = "";
+        window.ThemeGamesUI._lastWlStepKey = "";
+        window.ThemeGamesUI.localSliderVal = 50;
       }
       document.getElementById("game-room-overlay")?.classList.add("hidden");
       this.isGmUnlocked = false;
@@ -2174,7 +2838,7 @@
 
       return `
         <div class="section-card top-schedule-card">
-          <details class="top-schedule-details">
+          <details class="top-schedule-details" data-detail-key="top-schedule">
             <summary>
               <div class="sched-summary-row">
                 <div style="min-width:0;flex:1;">
@@ -2226,7 +2890,7 @@
     // ==================== 🏠 分頁二：個人主頁 (開賽前自動隱藏遊戲機制保留驚喜！) ====================
     renderPersonalDashboard(ctx) {
       const { me, players, ledger, claims, badgesAwarded, globalCfg, scoreboard, sceneInfo, isGmUnlocked } = ctx;
-      const isPreEvent = sceneInfo.scene === "pre_event";
+      const isPreEvent = sceneInfo.scene === "pre_event" || sceneInfo.scene === "pre_checkin";
       const myStat = scoreboard.byId[me.id] || { baseScore: 0, rawRank: 1 };
       const g = { ...CFG.DEFAULTS, ...(globalCfg || {}) };
 
@@ -2265,15 +2929,8 @@
                 <h2 style="font-size:21px;">${esc(me.name)}</h2>
                 <span class="room-pill">${me.room ? `🛏️ ${esc(me.room)}` : "🛏️ 房號待指派"}</span>
               </div>
-              <div class="muted-xs" style="margin-top:3px;">
-                ${
-                  isPreEvent
-                    ? `${me.push_tested && ok26 && ok27 ? "✅ 行前準備已完成" : "⏳ 請完成通知測試與下方個人資料填寫"}`
-                    : `已解鎖徽章：<b>${myBadges.length}</b> 枚 ｜ 已互動夥伴：<b>${myStat.interactionCount || 0}</b> 人`
-                }
-              </div>
             </div>
-            <div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">
+            <div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;flex-shrink:0;">
               <button class="btn btn-ghost btn-xs" title="切換音效開關" onclick="PartyApp.toggleSoundMute()">${isMuted ? "🔇 已靜音" : "🔊 音效開"}</button>
               ${
                 isGmUnlocked
@@ -2282,10 +2939,17 @@
               }
             </div>
           </div>
+          <div class="muted-xs" style="margin:-4px 0 10px 0;">
+            ${
+              isPreEvent
+                ? `${me.push_tested && ok26 && ok27 ? "✅ 行前準備已完成" : "⏳ 請完成通知測試與下方個人資料填寫"}`
+                : `🏅 已解鎖徽章：<b>${myBadges.length}</b> 枚 ｜ 🤝 已互動夥伴：<b>${myStat.interactionCount || 0}</b> 人`
+            }
+          </div>
 
           ${
             isPreEvent
-              ? `<div class="thigh-locked-bar" style="margin-top:4px;">🎮 目前為暖身練習階段（無積分消耗）；正式活動開始時將自動發放 300 PT 榮譽積分與夥伴默契任務！</div>`
+              ? `<div class="thigh-locked-bar" style="margin-top:4px;">🤫 行前準備期間保密中！活動正式開始時將自動發放開賽積分、隱藏任務與秘密大腿配對！</div>`
               : `
                 ${
                   myBadges.length > 0
@@ -2301,70 +2965,47 @@
 
                 <div class="blind-stats-grid">
                   <div class="stat-tile">
-                    <div class="stat-label">💰 我的目前原始積分</div>
+                    <div class="stat-label">💰 原始積分</div>
                     <div class="stat-val gold-text">${window.PartyEngine.fmtPt(myStat.baseScore)} PT</div>
                   </div>
                   <div class="stat-tile">
-                    <div class="stat-label">🕵️ 目前原始分私密排名</div>
+                    <div class="stat-label">📊 私密排名</div>
                     <div class="stat-val cyan-text">第 ${myStat.rawRank} / ${scoreboard.totalPlayers} 名</div>
                   </div>
                 </div>
 
-                <div class="peek-card" style="margin-top:10px;" onclick="this.classList.toggle('revealed')">
-                  <span class="peek-hint">🦵 點擊翻開／蓋住偷看你的【秘密大腿 ×0.5 ＆ 二腿 ×0.3】（嚴禁外洩！）</span>
+                <div class="peek-card" style="margin-top:10px;" onclick="PartyApp.toggleThighPeek(this)">
+                  <span class="peek-hint">🦵 點此偷看秘密大腿 ×0.5 ＆ 二腿 ×0.3（5 秒自動蓋回）</span>
                   <div class="peek-secret thigh-reveal-row">
                     <div>🦵 大腿(×0.5)：<b>${esc(myStat.thighName)}</b></div>
                     <div>🦿 二腿(×0.3)：<b>${esc(myStat.secondThighName)}</b></div>
                   </div>
                 </div>
 
-                <!-- p: 個人主頁即時顯示已完成的秘密任務與打卡紀錄，點擊可查達成時間與投票細節 -->
-                <details ${myApprovedClaims.length > 0 ? "open" : ""} style="margin-top:10px;">
-                  <summary class="muted-xs" style="cursor:pointer;color:#fde047;font-weight:700;">
-                    🕵️ 我的已達成秘密任務 ＆ 認證紀錄（${myApprovedClaims.length} 筆・點擊查看時間＆投票明細）
-                  </summary>
-                  <div data-scroll-key="my-claims-scroll" style="margin-top:6px;max-height:190px;overflow-y:auto;">
-                    ${
-                      myApprovedClaims.length === 0
-                        ? `<div class="muted-xs" style="padding:4px 0;">尚無已完成的秘密任務或同伴打卡紀錄</div>`
-                        : myApprovedClaims
-                            .map((c) => {
-                              const tStr = this.formatShortTime(
-                                c.approved_at || c.updated_at || c.created_at
-                              );
-                              return `<div class="history-row clickable-row" style="font-size:12.5px;" onclick="PartyApp.openClaimDetailModal('${esc(c.id)}')">
-                                <div style="min-width:0;flex:1;">
-                                  <div><b>✅ ${esc(c.title)}</b></div>
-                                  <div class="muted-xs">🕒 達成時間：${esc(tStr || "剛剛")} ｜ 點擊查看投票明細 ▸</div>
-                                </div>
-                                <b style="color:#6ee7b7;flex-shrink:0;">+${c.points} PT</b>
-                              </div>`;
-                            })
-                            .join("")
-                    }
-                  </div>
-                </details>
+                <!-- h & l: 改為顯眼可點擊按鈕開啟清單視窗，徹底根治自動一直展開 Bug 並讓所有人一眼知道能點擊查看明細！ -->
+                <div class="profile-record-btns" style="margin-top:12px;">
+                  <button type="button" class="btn btn-secondary btn-sm profile-rec-btn" onclick="PartyApp.openMyClaimsListModal()">
+                    <span>🎯 已達成秘密任務＆認證紀錄</span>
+                    <span class="q-tag q-ok">${myApprovedClaims.length} 筆 ▸</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm profile-rec-btn" onclick="PartyApp.openMyLedgerListModal()">
+                    <span>📜 查看我的個人積分存摺明細</span>
+                    <span class="q-tag q-cheer">${myLedger.length} 筆 ▸</span>
+                  </button>
+                </div>
 
-                <!-- m: 個人積分存摺同步顯示獲得時間，點擊可查看歷史回顧 -->
-                <details style="margin-top:10px;">
-                  <summary class="muted-xs" style="cursor:pointer;">📜 展開我的個人積分存摺明細（共 ${myLedger.length} 筆・點擊看歷史回顧）</summary>
-                  <div data-scroll-key="my-ledger-scroll" style="margin-top:6px;max-height:240px;overflow-y:auto;">
-                    ${
-                      myLedger.length === 0
-                        ? `<div class="muted-xs">尚無積分變動紀錄</div>`
-                        : myLedger
-                            .map((l) => {
-                              const tStr = this.formatShortTime(l.created_at);
-                              return `<div class="history-row clickable-row" style="font-size:12.5px;" onclick="PartyApp.openLedgerDetailModal('${esc(l.id)}')">
-                                <div style="min-width:0;flex:1;">
-                                  <div>${esc(l.reason)}</div>
-                                  <div class="muted-xs">🕒 ${esc(tStr || "--:--")} ｜ 點擊查看回顧 ▸</div>
-                                </div>
-                                <b style="color:${l.delta >= 0 ? "#6ee7b7" : "#fda4af"};flex-shrink:0;">${l.delta >= 0 ? `+${l.delta}` : l.delta} PT</b>
-                              </div>`;
-                            })
-                            .join("")
-                    }
+                <details class="rule-guide-box" data-detail-key="badge-catalog" style="margin-top:10px;margin-bottom:0;">
+                  <summary>🏅 全場自動成就徽章 ＆ 四大王冠圖鑑（共 ${CFG.BADGE_CATALOG.filter((b) => b.auto).length} 項）</summary>
+                  <div class="rule-block-inner" style="display:flex;flex-direction:column;gap:5px;">
+                    ${CFG.BADGE_CATALOG.filter((b) => b.auto)
+                      .map((b) => {
+                        const got = myBadges.some((mb) => mb.badge_code === b.code);
+                        return `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                          <span>${got ? "✅" : b.icon} <b>${esc(b.name)}</b> <span class="muted-xs">— ${esc(b.desc)}</span></span>
+                          <b class="gold-text" style="flex-shrink:0;">+${b.points}</b>
+                        </div>`;
+                      })
+                      .join("")}
                   </div>
                 </details>
               `
@@ -2373,10 +3014,10 @@
 
         <!-- 2. 行前必填：雙輪個人資料分享卡 (b: 範例獨立自動換行顯示 + textarea 不截斷！) -->
         <div class="section-card" id="share-cards-section">
-          <details class="share-form-details" ${!ok26 || !ok27 || isPreEvent ? "open" : ""}>
-            <summary style="font-weight:800;cursor:pointer;display:flex;justify-content:space-between;align-items:center;">
-              <span>✍️ 個人資料填寫（${esc(lbA)} ＆ ${esc(lbB)}）</span>
-              <span class="q-tag ${ok26 && ok27 ? "q-ok" : "q-lock"}">${ok26 && ok27 ? "✅ 已完成" : "⏳ 請填寫"}</span>
+          <details class="share-form-details" data-detail-key="share-form" ${!ok26 || !ok27 || isPreEvent ? "open" : ""}>
+            <summary style="font-weight:800;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>✍️ 分享卡（${esc(lbA)}＆${esc(lbB)}）</span>
+              <span class="q-tag ${ok26 && ok27 ? "q-ok" : "q-lock"}" style="flex-shrink:0;">${ok26 && ok27 ? "✅ 已完成" : "⏳ 請填寫"}</span>
             </summary>
             <p class="muted-xs" style="margin:8px 0;">請分別寫下【${esc(lbA)}】與【${esc(lbB)}】（請勿在內文寫出自己名字），並各附上 <b>1 個真實細節 + 3 個瞎掰假細節</b>：</p>
 
@@ -2408,21 +3049,21 @@
           </details>
         </div>
 
-        <!-- 3. 分房與民宿資訊卡 -->
+        <!-- 3. 民宿百寶箱 -->
         <div class="section-card">
-          <div class="section-title">🏠 分房資訊 ＆ 民宿百寶箱</div>
+          <div class="section-title">🏠 民宿百寶箱 ＆ 室友</div>
           <div class="villa-grid">
-            <div><b>🛏️ 我的房間</b>：${me.room ? esc(me.room) : "等待指派中"}</div>
             <div><b>👥 同房室友</b>：${roommates.length ? roommates.map((r) => esc(r.name)).join("、") : "尚無／單人"}</div>
-            <div>
-              <b>📶 Wi-Fi</b>：<code>${esc(g.villaInfo?.wifiSsid || "")}</code> ／ 密碼：<code>${esc(g.villaInfo?.wifiPass || "")}</code>
-              <button class="btn-copy" onclick="navigator.clipboard?.writeText('${esc(g.villaInfo?.wifiPass || "")}');PartyApp.toast('已複製 Wi-Fi 密碼！')">複製</button>
+            <div><b>📶 Wi-Fi 名稱</b>：<code>${esc(g.villaInfo?.wifiSsid || "")}</code></div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span><b>🔑 Wi-Fi 密碼</b>：<code>${esc(g.villaInfo?.wifiPass || "")}</code></span>
+              <button class="btn-copy" onclick="PartyApp.copyText('${escJsAttr(g.villaInfo?.wifiPass || "")}', ' Wi-Fi 密碼')">複製密碼</button>
             </div>
             ${
               g.villaInfo?.doorCode
-                ? `<div>
-                     <b>🚪 大門密碼</b>：<code>${esc(g.villaInfo.doorCode)}</code>
-                     <button class="btn-copy" onclick="navigator.clipboard?.writeText('${esc(g.villaInfo.doorCode)}');PartyApp.toast('已複製大門密碼！')">複製</button>
+                ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                     <span><b>🚪 大門密碼</b>：<code>${esc(g.villaInfo.doorCode)}</code></span>
+                     <button class="btn-copy" onclick="PartyApp.copyText('${escJsAttr(g.villaInfo.doorCode)}', '大門密碼')">複製密碼</button>
                    </div>`
                 : ""
             }
@@ -2441,7 +3082,7 @@
         <!-- 4. 跨年夥伴大頭貼牆（支援點擊檢視與 UGC 隱藏／檢舉安全機制） -->
         <div class="section-card">
           <div class="section-title">👥 已報到夥伴牆 (${players.length} 人)</div>
-          <div class="muted-xs" style="margin-bottom:8px;">點擊成員頭貼可查看房號資訊，或管理隱藏／檢舉不當圖文內容：</div>
+          <div class="muted-xs" style="margin-bottom:8px;">點擊成員頭貼可查看房號與互動管理：</div>
           <div class="members-wall">
             ${(players || [])
               .map((p) => {
@@ -2449,7 +3090,7 @@
                 const isBlocked = getBlockedIdsSet().has(p.id);
                 const dispName = isBlocked ? "已隱藏成員" : p.name;
                 return `
-                  <div class="member-tile" style="cursor:pointer;${isBlocked ? "opacity:0.55;" : ""}" onclick="PartyApp.openMemberSafetyModal('${esc(p.id)}')">
+                  <div class="member-tile" style="cursor:pointer;${isBlocked ? "opacity:0.55;" : ""}" onclick="PartyApp.openMemberSafetyModal('${escJsAttr(p.id)}')">
                     ${avatarHtml(p, 46)}
                     <div class="member-name">${esc(dispName)}</div>
                     <div class="muted-xs">${esc(p.room || "待分房")}</div>
@@ -2463,7 +3104,7 @@
 
         <!-- 5. 帳號管理、隱私權與自助刪除帳號（App Store Guideline 5.1.1(v)） -->
         <div class="section-card">
-          <details>
+          <details data-detail-key="account-privacy">
             <summary class="muted-xs" style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;">
               <span>⚙️ 帳號管理、隱私權政策與純娛樂聲明</span>
               <span>展開 ▾</span>
@@ -2646,12 +3287,24 @@
       return (claim && claim.day_key) || fallbackDateKey;
     },
 
+    // 🌅 晨間陽光鳥嚴格時段檢查（06:30～09:00）＋以自然日曆日期為唯一鍵（防 07:30 + 08:05 同早雙領！）
+    getMorningBirdWindowInfo(ctx = null) {
+      const g = { ...CFG.DEFAULTS, ...(ctx?.globalCfg || this.data.globalCfg || {}) };
+      const effNow = window.PartyEngine.getEffectiveNowMs(g, window.PartyDB.serverNowMs);
+      const tp = window.PartyEngine.taipeiParts(effNow);
+      const mins = Number(tp.hh) * 60 + Number(tp.mi);
+      return {
+        open: mins >= 390 && mins <= 540, // 06:30 ~ 09:00
+        calDate: tp.dateKey,
+        timeStr: `${tp.hh}:${tp.mi}`,
+      };
+    },
+
     renderChoreCheckInCard(ctx) {
       const { me, claims, globalCfg } = ctx;
       const g = { ...CFG.DEFAULTS, ...(globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
-      const effNowMs = window.PartyEngine.getEffectiveNowMs(g, window.PartyDB.serverNowMs);
-      const todayCalDate = window.PartyEngine.taipeiParts(effNowMs).dateKey;
+      const dayKey = this.getEffectiveDayKey(ctx);
+      const mbInfo = this.getMorningBirdWindowInfo(ctx);
       const checkInBadges = CFG.BADGE_CATALOG.filter((b) => !b.auto);
       const myPendingChores = (claims || []).filter(
         (c) =>
@@ -2662,7 +3315,7 @@
 
       const innerHtml = `
         <p class="muted-xs" style="margin-bottom:8px;">
-          幫忙團體事務或早起現身客廳，請現場夥伴確認即入帳：
+          幫忙團體事務或早起現身客廳，請現場夥伴確認即入帳（神隊友每日限 1 次於 08:00 刷新；晨間陽光鳥限每日 06:30～09:00 打卡 1 次）：
         </p>
         ${
           myPendingChores.length > 0
@@ -2671,7 +3324,7 @@
                   .map(
                     (c) => `<div class="muted-xs" style="color:#fcd34d;display:flex;justify-content:space-between;align-items:center;gap:8px;background:rgba(245,158,11,0.1);padding:6px 8px;border-radius:8px;">
                       <span>⏳ <b>${esc(c.title)}</b> 認證中：${esc(this.formatPendingApprovers(c, ctx))}</span>
-                      <button type="button" class="btn btn-ghost btn-xs" style="padding:2px 8px;font-size:11px;flex-shrink:0;" onclick="PartyApp.cancelMyPendingClaim('${esc(c.id)}')">↺ 撤回重選</button>
+                      <button type="button" class="btn btn-ghost btn-xs" style="padding:4px 10px;font-size:12px;flex-shrink:0;" onclick="PartyApp.cancelMyPendingClaim('${esc(c.id)}')">↺ 撤回重選</button>
                     </div>`
                   )
                   .join("")}
@@ -2681,37 +3334,41 @@
         <div class="cheer-btn-grid">
           ${checkInBadges
             .map((b) => {
-              const totalLimit = b.maxCount || (b.code === "morning_bird" ? 3 : 2);
-              const validClaims = (claims || []).filter(
+              const isMb = b.code === "morning_bird";
+              const targetKey = isMb ? mbInfo.calDate : dayKey;
+              const todayClaims = (claims || []).filter(
                 (c) =>
                   c.applicant_id === me.id &&
                   c.badge_code === b.code &&
-                  c.status !== "rejected"
+                  c.status !== "rejected" &&
+                  (isMb
+                    ? this.getMorningBirdCalDate(c, targetKey) === targetKey
+                    : (c.day_key || this.getMorningBirdCalDate(c, targetKey)) === targetKey)
               );
-              const totalUsed = validClaims.length;
-              const usedToday =
-                b.code === "morning_bird"
-                  ? validClaims.filter((c) => this.getMorningBirdCalDate(c, dayKey) === todayCalDate).length
-                  : 0;
-              const full =
-                b.code === "morning_bird"
-                  ? totalUsed >= totalLimit || usedToday >= 1
-                  : totalUsed >= totalLimit;
+              const pendingToday = todayClaims.some((c) => c.status === "pending");
+              const doneToday = todayClaims.some((c) => c.status === "approved");
+              const usedToday = todayClaims.length >= (b.dailyLimit || 1);
               const lockedBySeason = g.seasonStatus !== "active";
+              const lockedByWindow = isMb && !mbInfo.open;
+              const isDisabled = usedToday || lockedBySeason || lockedByWindow;
               const subTxt = lockedBySeason
-                ? "🔒 活動開始後開放"
-                : b.code === "morning_bird"
-                ? usedToday >= 1 && totalUsed < totalLimit
-                  ? `✅ 今日已打卡 (累計 ${totalUsed}/${totalLimit})`
-                  : `需 ${b.needWitness} 人見證 (累計 ${totalUsed}/${totalLimit}・每日1次)`
-                : `需 ${b.needWitness} 人見證 (${totalUsed}/${totalLimit})`;
+                ? "🔒 活動已終局結算鎖定"
+                : doneToday
+                ? "✅ 今日已打卡"
+                : pendingToday
+                ? "⏳ 今日認證中"
+                : lockedByWindow
+                ? "⏰ 限 06:30～09:00"
+                : isMb
+                ? `需 ${b.needWitness} 人見證 (至 09:00)`
+                : `需 ${b.needWitness} 人見證`;
               return `
-                <button class="btn ${full ? "btn-ghost" : "btn-secondary"} btn-sm"
+                <button class="btn ${isDisabled ? "btn-ghost" : "btn-secondary"} btn-sm"
                   style="text-align:left;display:flex;flex-direction:column;gap:2px;"
-                  ${full || lockedBySeason ? "disabled" : ""}
+                  ${isDisabled ? "disabled" : ""}
                   onclick="PartyApp.openChoreClaimModal('${b.code}')">
                   <span>${b.icon} <b>${esc(b.name)}</b> <small class="gold-text">+${b.points}</small></span>
-                  <span class="muted-xs" style="font-size:11px;">
+                  <span class="muted-xs" style="font-size:12px;">
                     ${subTxt}
                   </span>
                 </button>
@@ -2723,12 +3380,12 @@
 
       return `
         <div class="section-card" style="margin-top:14px;">
-          <details>
+          <details data-detail-key="chore-card">
             <summary style="font-weight:800;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span>🙌 神隊友互助 ＆ 早起打卡</span>
-              <span style="display:flex;align-items:center;gap:6px;">
+              <span>🙌 神隊友互助 ＆ 早起打卡<span style="white-space:nowrap;">（${esc(dayKey)}）</span></span>
+              <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                 ${myPendingChores.length > 0 ? `<span class="q-tag q-cheer">⏳ 認證中 ×${myPendingChores.length}</span>` : ""}
-                <span class="muted-xs">點擊展開 ▾</span>
+                <span class="rule-hint-pill">展開 ▾</span>
               </span>
             </summary>
             <div style="margin-top:10px;">${innerHtml}</div>
@@ -2760,7 +3417,7 @@
           ${
             isPreEvent
               ? `<p class="muted-sm">
-                   開跑前請先完成下方 2 項準備，並可於<b>【派對暖身練習大廳】</b>免費試玩 7 款小遊戲。
+                   活動正式開始前請先完成下方 2 項準備，所有神秘遊戲與賽制將於開賽瞬間自動揭曉！
                  </p>`
               : `<p class="muted-sm">確認通知音效並填妥個人資料卡，即可參與所有活動：</p>`
           }
@@ -2771,18 +3428,18 @@
           </div>
 
           <div class="grid-2-btns" style="margin-top:14px;">
-            <button class="btn ${me.push_tested ? "btn-secondary" : "btn-gold"}" onclick="PartyApp.testPushAndSound()">
-              🔔 ${me.push_tested ? "再次測試通知＆音效" : "點此測試通知＆音效"}
+            <button class="btn ${me.push_tested ? "btn-secondary" : "btn-gold"} btn-sm" style="white-space:nowrap;" onclick="PartyApp.testPushAndSound()">
+              🔔 ${me.push_tested ? "再測通知音效" : "測試通知音效"}
             </button>
-            <button class="btn ${ok26 && ok27 ? "btn-secondary" : "btn-gold"}" onclick="PartyApp.switchTab('dashboard','share-cards-section')">
-              ✍️ ${ok26 && ok27 ? "查看／修改個人資料" : "前往填寫個人資料"}
+            <button class="btn ${ok26 && ok27 ? "btn-secondary" : "btn-gold"} btn-sm" style="white-space:nowrap;" onclick="PartyApp.switchTab('dashboard','share-cards-section')">
+              ✍️ ${ok26 && ok27 ? "修改個人資料" : "填寫個人資料"}
             </button>
           </div>
         </div>
       `;
     },
 
-    renderPreEventStage(ctx, checkinOnly = false) {
+    renderPreEventStage(ctx) {
       const effNow = window.PartyEngine.getEffectiveNowMs(
         ctx.globalCfg,
         window.PartyDB.serverNowMs
@@ -2798,43 +3455,27 @@
         : "待設定";
 
       return `
-        ${this.renderCollapsibleScheduleCard(ctx)}
         ${
           launchAt > 0
             ? `<div id="launch-countdown-card" class="launch-countdown-card" data-launch-ms="${launchAt}">
                  <span class="scene-pill pill-gold">🚀 正式團康活動倒數計時</span>
-                 <div style="font-weight:900;font-size:17px;color:#f8fafc;margin-top:8px;">
-                   正式行程將在 <span id="lcd-inline-summary" class="gold-text">${dd}日 ${String(hh).padStart(2, "0")}時 ${String(mm).padStart(2, "0")}分 ${String(ss).padStart(2, "0")}秒</span> 後登場！
-                 </div>
                  <div class="lcd-grid">
                    <div class="lcd-tile"><div id="lcd-dd" class="lcd-num">${String(dd).padStart(2, "0")}</div><div class="lcd-unit">日 (DAYS)</div></div>
                    <div class="lcd-tile"><div id="lcd-hh" class="lcd-num">${String(hh).padStart(2, "0")}</div><div class="lcd-unit">時 (HRS)</div></div>
                    <div class="lcd-tile"><div id="lcd-mm" class="lcd-num">${String(mm).padStart(2, "0")}</div><div class="lcd-unit">分 (MIN)</div></div>
                    <div class="lcd-tile"><div id="lcd-ss" class="lcd-num">${String(ss).padStart(2, "0")}</div><div class="lcd-unit">秒 (SEC)</div></div>
                  </div>
-                 <div class="muted-xs">⏰ 預計正式開跑：<b>${esc(launchTimeTxt)}</b>${checkinOnly ? "（主辦人將於開場時統一啟動賽桌！）" : "（下方暖身練習大廳現已全天候開放試玩！）"}</div>
+                 <div class="muted-xs">⏰ 預計開跑：<b>${esc(launchTimeTxt)}</b>（時間一到自動解封神秘遊戲！）</div>
                </div>`
             : ""
         }
-        ${this.renderFirstLoginCheckCard(ctx, !checkinOnly)}
-        ${
-          checkinOnly
-            ? `<div class="dining-hero-card">
-                 <div style="font-size:36px;">⏳🥂✨</div>
-                 <h3>行前期待倒數 ＆ 報到準備期間</h3>
-                 <p class="muted-sm" style="margin-top:6px;">
-                   正式開跑前暫停開桌！請先完成上方<b>通知測試</b>與<b>個人分享卡</b>。
-                 </p>
-               </div>`
-            : window.PartyGamesUI.renderLobby(ctx, { forceTestOnly: true, unlimitedWarmup: true })
-        }
+        ${this.renderFirstLoginCheckCard(ctx, true)}
       `;
     },
 
     renderGameStage(ctx) {
       const scene = ctx.sceneInfo.scene;
-      if (scene === "pre_event") return this.renderPreEventStage(ctx, false);
-      if (scene === "pre_checkin") return this.renderPreEventStage(ctx, true);
+      if (scene === "pre_event" || scene === "pre_checkin") return this.renderPreEventStage(ctx);
       if (scene === "viewer") return this.renderViewerSettlementStage(ctx);
 
       const firstLoginBanner = this.renderFirstLoginCheckCard(ctx, false);
@@ -2843,10 +3484,10 @@
         return `
           ${firstLoginBanner}
           <div class="dining-hero-card">
-            <div style="font-size:38px;">🍽️🥂</div>
-            <h3>用餐 ＆ 自由社交時間</h3>
+            <div style="font-size:38px;">☕🌙</div>
+            <h3>Rest 休息時段</h3>
             <p class="muted-sm" style="margin-top:6px;">
-              計分賽桌暫停開放，好好吃飯聊天！期間可解下方<b>隱藏任務</b>與<b>神隊友打卡</b>。
+              目前為 Rest 休息時段，暫停自由賽桌遊戲！好好用餐聊天休息，期間可解下方<b>隱藏任務</b>與<b>神隊友打卡</b>。
             </p>
           </div>
           ${this.renderHiddenMissionsDrawer(ctx, true)}
@@ -2873,14 +3514,14 @@
     renderHiddenMissionsDrawer(ctx, openByDefault) {
       const { me, missions, claims, ledger, globalCfg } = ctx;
       const g = { ...CFG.DEFAULTS, ...(globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
+      const dayKey = this.getEffectiveDayKey(ctx);
       const mid = `${me.id}_${dayKey}`;
       const myM = (missions || []).find((m) => m.id === mid);
 
       if (!myM) {
         return `
           <div class="section-card" style="margin-top:14px;">
-            <div class="section-title">🕵️ 今日個人 Chill 隱藏任務</div>
+            <div class="section-title">🎯 今日個人 Chill 隱藏任務</div>
             <button class="btn btn-gold btn-sm" onclick="PartyApp.ensureTodayMissions()">🃏 抽取我今日的 3 張隱藏任務卡</button>
           </div>
         `;
@@ -2898,10 +3539,10 @@
 
       return `
         <div class="section-card" style="margin-top:14px;">
-          <details ${openByDefault ? "open" : ""}>
-            <summary style="font-weight:800;cursor:pointer;display:flex;justify-content:space-between;align-items:center;">
-              <span>🕵️ 我的今日秘密隱藏任務（${esc(dayKey)}）</span>
-              <span class="q-tag ${myM.locked ? "q-ok" : "q-cheer"}">${myM.locked ? "🔒 已鎖定開解中" : `🎲 可重抽 ${rerollsLeft} 次`}</span>
+          <details data-detail-key="hidden-missions" ${openByDefault ? "open" : ""}>
+            <summary style="font-weight:800;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>🎯 今日秘密隱藏任務<span style="white-space:nowrap;">（${esc(dayKey)}）</span></span>
+              <span class="q-tag ${myM.locked ? "q-ok" : "q-cheer"}" style="flex-shrink:0;">${myM.locked ? "🔒 已鎖定開解中" : `🎲 可重抽 ${rerollsLeft} 次`}</span>
             </summary>
 
             ${
@@ -2941,21 +3582,20 @@
                                    ? `<button class="btn btn-secondary btn-xs" onclick="PartyApp.rerollSingleMission(${idx})">🔄 換掉這張 (剩 ${rerollsLeft} 次)</button>`
                                    : `<span class="muted-xs">🎲 重抽已用完</span>`
                                }
-                               <span class="muted-xs" style="color:#94a3b8;">🔒 按下方鎖定後即可申請認證</span>
                              </div>`
                           : isDone
-                          ? `<div class="clickable-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:9px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);" ${approvedClaim ? `onclick="PartyApp.openClaimDetailModal('${esc(approvedClaim.id)}')"` : ""}>
+                          ? `<div class="clickable-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:9px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);" ${approvedClaim ? `onclick="PartyApp.openClaimDetailModal('${escJsAttr(approvedClaim.id)}')"` : ""}>
                                <span class="muted-xs" style="color:#6ee7b7;font-weight:800;">✅ 已認證入帳${approvedClaim ? `（${esc(this.formatShortTime(approvedClaim.approved_at || approvedClaim.updated_at || approvedClaim.created_at))}）` : ""}</span>
                                ${approvedClaim ? `<span class="muted-xs" style="color:#fde047;font-weight:700;">🔍 認證細節 ▸</span>` : ""}
                              </div>`
                           : existingClaim
                           ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                                <span class="muted-xs" style="color:#fcd34d;">⏳ ${esc(this.formatPendingApprovers(existingClaim, ctx))}</span>
-                               <button type="button" class="btn btn-ghost btn-xs" style="padding:3px 9px;font-size:11.5px;" onclick="PartyApp.cancelMyPendingClaim('${esc(existingClaim.id)}')">
+                               <button type="button" class="btn btn-ghost btn-xs" style="padding:3px 9px;" onclick="PartyApp.cancelMyPendingClaim('${escJsAttr(existingClaim.id)}')">
                                  ↺ 撤回重選見證人
                                </button>
                              </div>`
-                          : `<button class="btn btn-gold btn-xs" onclick="PartyApp.openMissionClaimModal('${c.id}')">🙋 我完成了！發起當事人＆見證認證</button>`
+                          : `<button class="btn btn-gold btn-xs" onclick="PartyApp.openMissionClaimModal('${escJsAttr(c.id)}')">🙋 我完成了！發起當事人＆見證認證</button>`
                       }
                     </div>
                   `;
@@ -2965,7 +3605,7 @@
 
             ${
               !myM.locked
-                ? `<button class="btn btn-gold" style="width:100%;margin-top:10px;" onclick="PartyApp.lockMyMissions()">
+                ? `<button class="btn btn-gold" style="width:100%;margin-top:10px;" onclick="PartyApp.confirmLockMyMissions()">
                     🔒 鎖定今日這 3 張任務・正式開始行動！
                   </button>`
                 : ""
@@ -2994,59 +3634,73 @@
     renderPendingApprovalsBanner(list, ctx) {
       const playerMap = {};
       (ctx.players || []).forEach((p) => (playerMap[p.id] = p));
-      return `
-        <div class="verify-alert-box">
-          ${list
-            .map((c) => {
-              const applicant = playerMap[c.applicant_id] || { name: "夥伴" };
-              const isTarget = c.target_id === ctx.me.id;
-              const roleLabel = isTarget ? "互動當事人" : "現場見證人";
-              return `
-                <div class="verify-prominent-card" id="verify-card-${esc(c.id)}">
-                  <div style="display:flex;align-items:center;gap:10px;">
-                    ${avatarHtml(applicant, 42)}
-                    <div style="min-width:0;flex:1;">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <span class="hh-tag" style="margin-left:0;">🤝 認證邀請（${roleLabel}）</span>
-                        <span class="gold-text" style="font-size:12.5px;">+${c.points} PT</span>
-                        ${c.photo_url === "LINE_ALBUM" ? `<span class="q-tag q-ok">📸 已傳群組相簿</span>` : ""}
-                      </div>
-                      <div style="margin-top:4px;font-size:14px;">
-                        <b>${esc(applicant.name)}</b> 請你確認達成：<b>${esc(c.title)}</b>
-                      </div>
-                    </div>
+      const cardsHtml = list
+        .map((c) => {
+          const applicant = playerMap[c.applicant_id] || { name: "夥伴" };
+          const isTarget = c.target_id === ctx.me.id;
+          const roleLabel = isTarget ? "當事人" : "見證人";
+          return `
+            <div class="verify-prominent-card" id="verify-card-${esc(c.id)}">
+              <div style="display:flex;align-items:center;gap:9px;">
+                ${avatarHtml(applicant, 38)}
+                <div style="min-width:0;flex:1;">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="hh-tag" style="margin-left:0;">🤝 ${roleLabel}認證</span>
+                    <span class="gold-text" style="font-size:12.5px;">+${c.points} PT</span>
+                    ${c.photo_url === "LINE_ALBUM" ? `<span class="q-tag q-ok">📸 已傳相簿</span>` : ""}
                   </div>
-                  <div class="grid-2-btns" style="margin-top:10px;">
-                    <button class="btn btn-ghost btn-xs" onclick="PartyApp.rejectClaim('${esc(c.id)}')">
-                      ✕ 點錯人／退回重選
-                    </button>
-                    <button class="btn btn-emerald btn-sm" onclick="PartyApp.approveClaim('${esc(c.id)}', '${isTarget ? "target" : "witness"}')">
-                      ✅ 確有此事・幫他認證
-                    </button>
+                  <div style="margin-top:3px;font-size:13.5px;">
+                    <b>${esc(applicant.name)}</b>：<b>${esc(c.title)}</b>
                   </div>
                 </div>
-              `;
-            })
-            .join("")}
-        </div>
-      `;
+              </div>
+              <div class="grid-2-btns" style="margin-top:8px;">
+                <button class="btn btn-ghost btn-xs" onclick="PartyApp.rejectClaim('${escJsAttr(c.id)}')">
+                  ✕ 退回重選
+                </button>
+                <button class="btn btn-emerald btn-sm" onclick="PartyApp.approveClaim('${escJsAttr(c.id)}', '${isTarget ? "target" : "witness"}')">
+                  ✅ 幫他認證
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      if (list.length > 1) {
+        return `
+          <div class="verify-alert-box">
+            <details class="pending-approvals-details" data-detail-key="pending-approvals-box" open>
+              <summary class="pending-approvals-summary">
+                <span>🤝 有 <b>${list.length}</b> 筆好友認證邀請等你確認</span>
+                <span class="rule-hint-pill">展開／收合 ▾</span>
+              </summary>
+              <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">${cardsHtml}</div>
+            </details>
+          </div>
+        `;
+      }
+      return `<div class="verify-alert-box">${cardsHtml}</div>`;
     },
 
     // --- 🏆 Viewer 終局 4 幕逐步頒獎典禮 ＆ 個人榮耀戰績紀念卡 ---
     async setCeremonyStage(stageNum) {
-      const next = Math.min(4, Math.max(1, Number(stageNum) || 1));
-      const ctx = this.getContext();
-      const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}), ceremonyStage: next };
-      this.localCeremonyPreviewStage = 0;
-      await window.PartyDB.upsert("config", [{ key: "global", value: g }]);
-      if (next === 4) {
-        window.PartyFX.playTone("win");
-        window.PartyFX.haptic("heavy");
-        window.PartyFX.launchFireworksShow({ celebration: false, durationMs: 3800 });
-      } else {
-        window.PartyFX.playTone("bell");
-      }
-      await this.refreshAll();
+      return window.PartyDB.withLock("gm_ceremony_stage", async () => {
+        const next = Math.min(4, Math.max(1, Number(stageNum) || 1));
+        this.localCeremonyPreviewStage = 0;
+        this.lastKnownCeremonyStage = next;
+        await window.PartyDB.transactRow("config", "global", (cur) => {
+          const curVal = (cur && cur.value) || this.data.globalCfg || CFG.DEFAULTS;
+          return { key: "global", value: { ...CFG.DEFAULTS, ...curVal, ceremonyStage: next } };
+        });
+        if (next === 4) {
+          window.PartyFX.playTone("win");
+          window.PartyFX.haptic("heavy");
+          window.PartyFX.launchFireworksShow({ celebration: false, durationMs: 3800 });
+        } else {
+          window.PartyFX.playTone("bell");
+        }
+        await this.refreshAll();
+      });
     },
 
     renderViewerSettlementStage(ctx) {
@@ -3060,7 +3714,7 @@
           ? this.localCeremonyPreviewStage
           : gmStage;
 
-      const crowns = (badgesAwarded || []).filter((b) => b.badge_code.startsWith("crown_"));
+      const crowns = (badgesAwarded || []).filter((b) => String(b.badge_code || "").startsWith("crown_"));
       const crownGroups = [];
       const crownGroupMap = {};
       crowns.forEach((c) => {
@@ -3085,11 +3739,212 @@
       const champions = sortedFinal.filter((r) => r.finalRank === 1);
 
       const stageNames = [
-        { s: 1, label: "第1幕 王冠" },
-        { s: 2, label: "第2幕 大腿網" },
-        { s: 3, label: "第3幕 亞季軍" },
-        { s: 4, label: "第4幕 總冠軍" },
+        { s: 1, label: "1.王冠" },
+        { s: 2, label: "2.大腿網" },
+        { s: 3, label: "3.亞季軍" },
+        { s: 4, label: "4.總冠軍" },
       ];
+
+      // k: 倒序排列（最新揭曉的幕排在最頂部，無須滑到底部就能直接看到最新揭曉結果！）
+      const stage1Html = `
+        <!-- 第 1 幕：四大傳奇王冠得主（S4: 並列第一共享王冠並排在同一列） -->
+        <div class="section-card" style="margin-bottom:14px;">
+          <div class="section-title">👑 第 1 幕｜四大傳奇王冠得主 (+80 PT)</div>
+          ${
+            crownGroups.length > 0
+              ? crownGroups
+                  .map(
+                    (grp) => `<div class="history-row" style="flex-wrap:wrap;gap:6px;">
+                      <span>👑 <b>${esc(grp.title)}</b> — <b class="gold-text">${grp.winners.map((pid) => `👑 ${esc(playerMap[pid]?.name || pid)}`).join("、")}</b></span>
+                      <span class="muted-xs">${esc(grp.detail)}</span>
+                    </div>`
+                  )
+                  .join("")
+              : g.seasonStatus === "settling"
+              ? `<div class="muted-xs" style="color:#fde047;">⏳ 正在統計四大王冠與終局總榜，請稍候 1～2 秒…</div>`
+              : `<div class="muted-xs">本場尚無符合條件之王冠紀錄</div>`
+          }
+        </div>
+      `;
+
+      const stage1TeaserHtml =
+        viewStage < 2
+          ? `<div class="empty-card" style="margin-bottom:14px;">
+               <div style="font-size:32px;margin-bottom:6px;">🥁🤫</div>
+               <div style="font-weight:800;color:#fde047;">下一幕即將揭曉：全場秘密大腿(×0.5) ＆ 二腿(×0.3) 關係網！</div>
+               <div class="muted-xs" style="margin-top:4px;">快猜猜這幾天到底是誰在暗中抱你的大腿…等待主持人揭曉！</div>
+             </div>`
+          : "";
+
+      const stage2InnerRows = (scoreboard.sortedRaw || [])
+        .map(
+          (r) => `<div class="history-row" style="flex-wrap:wrap;">
+            <span><b>${esc(r.name)}</b> <small class="muted-xs">(原始 ${window.PartyEngine.fmtPt(r.baseScore)} PT)</small></span>
+            <span class="muted-xs">🦵大腿：<b class="gold-text">${esc(r.thighName)}</b> (+${window.PartyEngine.fmtPt(r.thighBonus)}) ｜ 🦿二腿：<b class="cyan-text">${esc(r.secondThighName)}</b> (+${window.PartyEngine.fmtPt(r.secondBonus)})</span>
+          </div>`
+        )
+        .join("");
+
+      const stage2Html =
+        viewStage >= 2
+          ? viewStage >= 4
+            ? `<!-- 第 4 幕已含完整總排名與大腿加分，第 2 幕改收合避免雙倍冗長！ -->
+               <div class="section-card" style="margin-bottom:14px;">
+                 <details data-detail-key="ceremony-act2">
+                   <summary style="font-weight:800;cursor:pointer;color:#7dd3fc;">
+                     🦵 展開回顧第 2 幕｜原始排名順序大腿網 ▾
+                   </summary>
+                   <div style="margin-top:8px;">${stage2InnerRows}</div>
+                 </details>
+               </div>`
+            : `<!-- 第 2 幕：秘密大腿關係網大公開 -->
+               <div class="section-card" style="margin-bottom:14px;">
+                 <div class="section-title">🦵 第 2 幕｜全場秘密大腿(×0.5) ＆ 二腿(×0.3) 真相公開</div>
+                 ${stage2InnerRows}
+               </div>`
+          : "";
+
+      const stage2TeaserHtml =
+        viewStage === 2
+          ? `<div class="empty-card" style="margin-bottom:14px;">
+               <div style="font-size:32px;margin-bottom:6px;">🥈🥉</div>
+               <div style="font-weight:800;color:#fde047;">加計大腿分後大洗牌！即將揭曉決賽【季軍 #3 ＆ 亞軍 #2】！</div>
+             </div>`
+          : "";
+
+      const stage3Html =
+        viewStage >= 3 && viewStage < 4
+          ? `<div class="section-card" style="margin-bottom:14px;">
+               <div class="section-title">🥈🥉 第 3 幕｜決賽亞軍 ＆ 季軍得主揭曉！</div>
+               ${
+                 podium23.length > 0
+                   ? podium23
+                       .sort((a, b) => b.finalRank - a.finalRank)
+                       .map((row) => {
+                         const rankDelta = row.rawRank - row.finalRank;
+                         const deltaBadge =
+                           rankDelta > 0
+                             ? `<span style="color:#6ee7b7;font-size:12px;">▲ 逆轉 +${rankDelta} 名</span>`
+                             : rankDelta < 0
+                             ? `<span style="color:#fda4af;font-size:12px;">▼ ${rankDelta} 名</span>`
+                             : `<span class="muted-xs">持平</span>`;
+                         return `
+                           <div class="final-rank-card">
+                             <div class="fr-top">
+                               <div style="display:flex;align-items:center;gap:10px;">
+                                 <span class="rank-num">${row.finalRank === 2 ? "🥈#2" : "🥉#3"}</span>
+                                 ${avatarHtml(row.player, 42)}
+                                 <div>
+                                   <b>${esc(row.name)}</b> ${deltaBadge}
+                                   <div class="muted-xs">原始排名 #${row.rawRank}（原始 ${window.PartyEngine.fmtPt(row.baseScore)} PT）</div>
+                                 </div>
+                               </div>
+                               <div class="final-pt">${window.PartyEngine.fmtPt(row.finalScore)} <small>PT</small></div>
+                             </div>
+                           </div>
+                         `;
+                       })
+                       .join("")
+                   : `<div class="muted-xs">等待最終總冠軍一併揭曉！</div>`
+               }
+               <div class="empty-card" style="margin-top:12px;">
+                 <div style="font-size:34px;margin-bottom:4px;">🥁🔥👑</div>
+                 <div style="font-weight:900;font-size:17px;color:#fef08a;">全場屏息！！總冠軍 MVP 即將揭曉！！</div>
+               </div>
+             </div>`
+          : "";
+
+      // j: 已拿掉禮砲煙火按鈕
+      const stage4Html =
+        viewStage >= 4
+          ? `<!-- 第 4 幕：總冠軍登基 ＋ 個人榮耀戰績紀念卡 ＋ 完整總排名 -->
+             ${
+               champions.length > 0
+                 ? `<div class="trophy-mvp-banner">
+                      <div style="font-size:42px;line-height:1.1;">👑🎆🏆</div>
+                      <div class="eyebrow-tag" style="margin-top:6px;">GRAND CHAMPION MVP</div>
+                      <h2 style="font-size:26px;color:#fef08a;margin:8px 0 4px;">
+                        ${champions.map((c) => `👑 ${esc(c.name)}`).join("、")}
+                      </h2>
+                      <div style="font-size:20px;font-weight:900;color:#fff;">
+                        決賽總積分 ${window.PartyEngine.fmtPt(champions[0].finalScore)} PT 稱霸全場！
+                      </div>
+                    </div>`
+                 : ""
+             }
+
+             ${
+               myRow
+                 ? `<div class="souvenir-card">
+                      <div class="souvenir-header">
+                        <span class="eyebrow-tag">📸 個人榮耀戰績紀念卡（可截圖分享限動！）</span>
+                        <div class="muted-xs" style="margin-top:4px;">《${esc(evTitle)}》｜ ${esc(dateRange)}</div>
+                      </div>
+                      <div class="souvenir-hero">
+                        ${avatarHtml(myRow.player, 64)}
+                        <div style="text-align:left;min-width:0;flex:1;">
+                          <div style="font-size:20px;font-weight:900;color:#fff;">${esc(myRow.name)}</div>
+                          <div class="gold-text" style="font-size:15px;">🏆 總決賽排名 第 #${myRow.finalRank} / ${scoreboard.totalPlayers} 名</div>
+                          <div class="muted-xs">累積互動夥伴 ${myRow.interactionCount || 0} 人 ｜ 榮耀徽章 ${myBadges.length} 枚</div>
+                        </div>
+                        <div style="text-align:right;">
+                          <div class="muted-xs">決賽總分</div>
+                          <div style="font-size:26px;font-weight:900;color:#fef08a;line-height:1.1;">${window.PartyEngine.fmtPt(myRow.finalScore)}</div>
+                          <div class="muted-xs">PT</div>
+                        </div>
+                      </div>
+                      <div class="souvenir-grid">
+                        <div class="souvenir-stat"><span>💰 個人原始分</span><b>${window.PartyEngine.fmtPt(myRow.baseScore)} PT (#${myRow.rawRank})</b></div>
+                        <div class="souvenir-stat"><span>🦵 秘密大腿助攻</span><b>${esc(myRow.thighName)} (+${window.PartyEngine.fmtPt(myRow.thighBonus)})</b></div>
+                        <div class="souvenir-stat"><span>🦿 秘密二腿助攻</span><b>${esc(myRow.secondThighName)} (+${window.PartyEngine.fmtPt(myRow.secondBonus)})</b></div>
+                      </div>
+                      ${
+                        myBadges.length > 0
+                          ? `<div class="part-chips" style="margin-top:10px;justify-content:center;">
+                               ${myBadges
+                                 .map((b) => `<span class="badge-earned">🏅 ${esc(b.title)}</span>`)
+                                 .join("")}
+                             </div>`
+                          : ""
+                      }
+                    </div>`
+                 : ""
+             }
+
+             <div class="section-card" style="margin-bottom:14px;">
+               <div class="section-title">📊 最終決賽完整總排名（原始分 ＋ 大腿×0.5 ＋ 二腿×0.3）</div>
+               ${sortedFinal
+                 .map((row) => {
+                   const rankDelta = row.rawRank - row.finalRank;
+                   const deltaBadge =
+                     rankDelta > 0
+                       ? `<span style="color:#6ee7b7;font-size:12px;">▲ 逆轉 +${rankDelta} 名</span>`
+                       : rankDelta < 0
+                       ? `<span style="color:#fda4af;font-size:12px;">▼ ${rankDelta} 名</span>`
+                       : `<span class="muted-xs">持平</span>`;
+                   return `
+                     <div class="final-rank-card ${row.finalRank === 1 ? "champion" : ""}">
+                       <div class="fr-top">
+                         <div style="display:flex;align-items:center;gap:10px;">
+                           <span class="rank-num">#${row.finalRank}</span>
+                           ${avatarHtml(row.player, 42)}
+                           <div>
+                             <b>${esc(row.name)}</b> ${deltaBadge}
+                             <div class="muted-xs">原始排名 #${row.rawRank}（原始分 ${window.PartyEngine.fmtPt(row.baseScore)} PT）</div>
+                           </div>
+                         </div>
+                         <div class="final-pt">${window.PartyEngine.fmtPt(row.finalScore)} <small>PT</small></div>
+                       </div>
+                       <div class="fr-thighs">
+                         <span>🦵 大腿：<b>${esc(row.thighName)}</b> (+${window.PartyEngine.fmtPt(row.thighBonus)})</span>
+                         <span>🦿 二腿：<b>${esc(row.secondThighName)}</b> (+${window.PartyEngine.fmtPt(row.secondBonus)})</span>
+                       </div>
+                     </div>
+                   `;
+                 })
+                 .join("")}
+             </div>`
+          : "";
 
       return `
         <div class="nye-fireworks-card" style="margin-bottom:14px;">
@@ -3128,201 +3983,101 @@
           }
         </div>
 
-        <!-- 第 1 幕：四大傳奇王冠得主（S4: 並列第一共享王冠並排在同一列） -->
-        <div class="section-card" style="margin-bottom:14px;">
-          <div class="section-title">👑 第 1 幕｜四大傳奇王冠得主 (+80 PT)</div>
+        ${stage4Html}
+        ${stage3Html}
+        ${stage2TeaserHtml}
+        ${stage2Html}
+        ${stage1TeaserHtml}
+        ${stage1Html}
+      `;
+    },
+
+    // ==================== l & h：個人紀錄清單按鈕彈窗 ＋ 主題遊戲投票＆順序明細回顧 ====================
+    openMyClaimsListModal() {
+      const ctx = this.getContext();
+      if (!ctx?.me) return;
+      const myApprovedClaims = (ctx.claims || [])
+        .filter((c) => c.applicant_id === ctx.me.id && c.status === "approved")
+        .sort((a, b) =>
+          String(b.approved_at || b.updated_at || b.created_at || "").localeCompare(
+            String(a.approved_at || a.updated_at || a.created_at || "")
+          )
+        );
+      const modal = document.getElementById("party-modal");
+      const box = document.getElementById("party-modal-body");
+      if (!modal || !box) return;
+      modal.classList.remove("hidden");
+      box.innerHTML = `
+        <div class="modal-head">
+          <h3>🕵️ 已達成秘密任務＆認證紀錄（${myApprovedClaims.length} 筆）</h3>
+          <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
+        </div>
+        <div style="max-height:62vh;overflow-y:auto;">
           ${
-            crownGroups.length > 0
-              ? crownGroups
-                  .map(
-                    (grp) => `<div class="history-row" style="flex-wrap:wrap;gap:6px;">
-                      <span>👑 <b>${esc(grp.title)}</b> — <b class="gold-text">${grp.winners.map((pid) => `👑 ${esc(playerMap[pid]?.name || pid)}`).join("、")}</b></span>
-                      <span class="muted-xs">${esc(grp.detail)}</span>
-                    </div>`
-                  )
+            myApprovedClaims.length === 0
+              ? `<div class="muted-sm" style="padding:18px 0;text-align:center;">尚無已完成的秘密任務或神隊友打卡紀錄</div>`
+              : myApprovedClaims
+                  .map((c) => {
+                    const tStr = this.formatShortTime(
+                      c.approved_at || c.updated_at || c.created_at
+                    );
+                    return `<div class="history-row clickable-row" style="font-size:13px;" onclick="PartyApp.openClaimDetailModal('${esc(c.id)}', true)">
+                      <div style="min-width:0;flex:1;">
+                        <div><b>✅ ${esc(c.title)}</b></div>
+                        <div class="muted-xs">🕒 達成時間：${esc(tStr || "剛剛")} ｜ 點擊查看投票明細 ▸</div>
+                      </div>
+                      <b style="color:#6ee7b7;flex-shrink:0;">+${c.points} PT</b>
+                    </div>`;
+                  })
                   .join("")
-              : `<div class="muted-xs">本場尚無符合條件之王冠紀錄</div>`
           }
         </div>
+        <button class="btn btn-gold" style="width:100%;margin-top:12px;" onclick="PartyGamesUI.closeModal()">
+          ✕ 關閉視窗
+        </button>
+      `;
+    },
 
-        ${
-          viewStage < 2
-            ? `<div class="empty-card">
-                 <div style="font-size:32px;margin-bottom:6px;">🥁🤫</div>
-                 <div style="font-weight:800;color:#fde047;">下一幕即將揭曉：全場秘密大腿(×0.5) ＆ 二腿(×0.3) 關係網！</div>
-                 <div class="muted-xs" style="margin-top:4px;">快猜猜這幾天到底是誰在暗中抱你的大腿…等待主持人揭曉！</div>
-               </div>`
-            : `
-              <!-- 第 2 幕：秘密大腿關係網大公開 -->
-              <div class="section-card" style="margin-bottom:14px;">
-                <div class="section-title">🦵 第 2 幕｜全場秘密大腿(×0.5) ＆ 二腿(×0.3) 真相公開</div>
-                ${(scoreboard.sortedRaw || [])
-                  .map(
-                    (r) => `<div class="history-row" style="flex-wrap:wrap;">
-                      <span><b>${esc(r.name)}</b> <small class="muted-xs">(原始 ${window.PartyEngine.fmtPt(r.baseScore)} PT)</small></span>
-                      <span class="muted-xs">🦵大腿：<b class="gold-text">${esc(r.thighName)}</b> (+${window.PartyEngine.fmtPt(r.thighBonus)}) ｜ 🦿二腿：<b class="cyan-text">${esc(r.secondThighName)}</b> (+${window.PartyEngine.fmtPt(r.secondBonus)})</span>
-                    </div>`
-                  )
-                  .join("")}
-              </div>
-            `
-        }
-
-        ${
-          viewStage === 2
-            ? `<div class="empty-card">
-                 <div style="font-size:32px;margin-bottom:6px;">🥈🥉</div>
-                 <div style="font-weight:800;color:#fde047;">加計大腿分後大洗牌！即將揭曉決賽【季軍 #3 ＆ 亞軍 #2】！</div>
-               </div>`
-            : ""
-        }
-
-        ${
-          viewStage >= 3 && viewStage < 4
-            ? `
-              <div class="section-card" style="margin-bottom:14px;">
-                <div class="section-title">🥈🥉 第 3 幕｜決賽亞軍 ＆ 季軍得主揭曉！</div>
-                ${
-                  podium23.length > 0
-                    ? podium23
-                        .sort((a, b) => b.finalRank - a.finalRank)
-                        .map((row) => {
-                          const rankDelta = row.rawRank - row.finalRank;
-                          const deltaBadge =
-                            rankDelta > 0
-                              ? `<span style="color:#6ee7b7;font-size:12px;">▲ 逆轉 +${rankDelta} 名</span>`
-                              : rankDelta < 0
-                              ? `<span style="color:#fda4af;font-size:12px;">▼ ${rankDelta} 名</span>`
-                              : `<span class="muted-xs">持平</span>`;
-                          return `
-                            <div class="final-rank-card">
-                              <div class="fr-top">
-                                <div style="display:flex;align-items:center;gap:10px;">
-                                  <span class="rank-num">${row.finalRank === 2 ? "🥈#2" : "🥉#3"}</span>
-                                  ${avatarHtml(row.player, 42)}
-                                  <div>
-                                    <b>${esc(row.name)}</b> ${deltaBadge}
-                                    <div class="muted-xs">原始排名 #${row.rawRank}（原始 ${window.PartyEngine.fmtPt(row.baseScore)} PT）</div>
-                                  </div>
-                                </div>
-                                <div class="final-pt">${window.PartyEngine.fmtPt(row.finalScore)} <small>PT</small></div>
-                              </div>
-                            </div>
-                          `;
-                        })
-                        .join("")
-                    : `<div class="muted-xs">等待最終總冠軍一併揭曉！</div>`
-                }
-                <div class="empty-card" style="margin-top:12px;">
-                  <div style="font-size:34px;margin-bottom:4px;">🥁🔥👑</div>
-                  <div style="font-weight:900;font-size:17px;color:#fef08a;">全場屏息！！總冠軍 MVP 即將揭曉！！</div>
-                </div>
-              </div>
-            `
-            : ""
-        }
-
-        ${
-          viewStage >= 4
-            ? `
-              <!-- 第 4 幕：總冠軍登基 ＋ 個人榮耀戰績紀念卡 ＋ 完整總排名 -->
-              ${
-                champions.length > 0
-                  ? `<div class="trophy-mvp-banner">
-                       <div style="font-size:42px;line-height:1.1;">👑🎆🏆</div>
-                       <div class="eyebrow-tag" style="margin-top:6px;">GRAND CHAMPION MVP</div>
-                       <h2 style="font-size:26px;color:#fef08a;margin:8px 0 4px;">
-                         ${champions.map((c) => `👑 ${esc(c.name)}`).join("、")}
-                       </h2>
-                       <div style="font-size:20px;font-weight:900;color:#fff;">
-                         決賽總積分 ${window.PartyEngine.fmtPt(champions[0].finalScore)} PT 稱霸全場！
-                       </div>
-                       <button type="button" class="btn btn-secondary btn-xs" style="margin-top:10px;" onclick="window.PartyFX.playFirecrackers();window.PartyFX.launchFireworksShow({celebration:false,durationMs:3600});">
-                         🎆 為總冠軍施放禮砲煙火！
-                       </button>
-                     </div>`
-                  : ""
-              }
-
-              ${
-                myRow
-                  ? `<div class="souvenir-card">
-                       <div class="souvenir-header">
-                         <span class="eyebrow-tag">📸 個人榮耀戰績紀念卡（可截圖分享限動！）</span>
-                         <div class="muted-xs" style="margin-top:4px;">《${esc(evTitle)}》｜ ${esc(dateRange)}</div>
-                       </div>
-                       <div class="souvenir-hero">
-                         ${avatarHtml(myRow.player, 64)}
-                         <div style="text-align:left;min-width:0;flex:1;">
-                           <div style="font-size:20px;font-weight:900;color:#fff;">${esc(myRow.name)}</div>
-                           <div class="gold-text" style="font-size:15px;">🏆 總決賽排名 第 #${myRow.finalRank} / ${scoreboard.totalPlayers} 名</div>
-                           <div class="muted-xs">累積互動夥伴 ${myRow.interactionCount || 0} 人 ｜ 榮耀徽章 ${myBadges.length} 枚</div>
-                         </div>
-                         <div style="text-align:right;">
-                           <div class="muted-xs">決賽總分</div>
-                           <div style="font-size:26px;font-weight:900;color:#fef08a;line-height:1.1;">${window.PartyEngine.fmtPt(myRow.finalScore)}</div>
-                           <div class="muted-xs">PT</div>
-                         </div>
-                       </div>
-                       <div class="souvenir-grid">
-                         <div class="souvenir-stat"><span>💰 個人原始分</span><b>${window.PartyEngine.fmtPt(myRow.baseScore)} PT (#${myRow.rawRank})</b></div>
-                         <div class="souvenir-stat"><span>🦵 秘密大腿助攻</span><b>${esc(myRow.thighName)} (+${window.PartyEngine.fmtPt(myRow.thighBonus)})</b></div>
-                         <div class="souvenir-stat"><span>🦿 秘密二腿助攻</span><b>${esc(myRow.secondThighName)} (+${window.PartyEngine.fmtPt(myRow.secondBonus)})</b></div>
-                       </div>
-                       ${
-                         myBadges.length > 0
-                           ? `<div class="part-chips" style="margin-top:10px;justify-content:center;">
-                                ${myBadges
-                                  .map((b) => `<span class="badge-earned">🏅 ${esc(b.title)}</span>`)
-                                  .join("")}
-                              </div>`
-                           : ""
-                       }
-                     </div>`
-                  : ""
-              }
-
-              <div class="section-card">
-                <div class="section-title">📊 最終決賽完整總排名（原始分 ＋ 大腿×0.5 ＋ 二腿×0.3）</div>
-                ${sortedFinal
-                  .map((row) => {
-                    const rankDelta = row.rawRank - row.finalRank;
-                    const deltaBadge =
-                      rankDelta > 0
-                        ? `<span style="color:#6ee7b7;font-size:12px;">▲ 逆轉 +${rankDelta} 名</span>`
-                        : rankDelta < 0
-                        ? `<span style="color:#fda4af;font-size:12px;">▼ ${rankDelta} 名</span>`
-                        : `<span class="muted-xs">持平</span>`;
-                    return `
-                      <div class="final-rank-card ${row.finalRank === 1 ? "champion" : ""}">
-                        <div class="fr-top">
-                          <div style="display:flex;align-items:center;gap:10px;">
-                            <span class="rank-num">#${row.finalRank}</span>
-                            ${avatarHtml(row.player, 42)}
-                            <div>
-                              <b>${esc(row.name)}</b> ${deltaBadge}
-                              <div class="muted-xs">原始排名 #${row.rawRank}（原始分 ${window.PartyEngine.fmtPt(row.baseScore)} PT）</div>
-                            </div>
-                          </div>
-                          <div class="final-pt">${window.PartyEngine.fmtPt(row.finalScore)} <small>PT</small></div>
-                        </div>
-                        <div class="fr-thighs">
-                          <span>🦵 大腿：<b>${esc(row.thighName)}</b> (+${window.PartyEngine.fmtPt(row.thighBonus)})</span>
-                          <span>🦿 二腿：<b>${esc(row.secondThighName)}</b> (+${window.PartyEngine.fmtPt(row.secondBonus)})</span>
-                        </div>
+    openMyLedgerListModal() {
+      const ctx = this.getContext();
+      if (!ctx?.me) return;
+      const myLedger = (ctx.ledger || []).filter((l) => l.player_id === ctx.me.id);
+      const modal = document.getElementById("party-modal");
+      const box = document.getElementById("party-modal-body");
+      if (!modal || !box) return;
+      modal.classList.remove("hidden");
+      box.innerHTML = `
+        <div class="modal-head">
+          <h3>📜 我的個人積分存摺（共 ${myLedger.length} 筆）</h3>
+          <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
+        </div>
+        <div class="muted-xs" style="margin-bottom:8px;">點擊任一筆紀錄可查看賽局／主題遊戲的投票、順序與得分細節：</div>
+        <div style="max-height:62vh;overflow-y:auto;">
+          ${
+            myLedger.length === 0
+              ? `<div class="muted-sm" style="padding:18px 0;text-align:center;">尚無積分變動紀錄</div>`
+              : myLedger
+                  .map((l) => {
+                    const tStr = this.formatShortTime(l.created_at);
+                    return `<div class="history-row clickable-row" style="font-size:13px;" onclick="PartyApp.openLedgerDetailModal('${esc(l.id)}', true)">
+                      <div style="min-width:0;flex:1;">
+                        <div>${esc(l.reason)}</div>
+                        <div class="muted-xs">🕒 ${esc(tStr || "--:--")} ｜ 點擊查看明細 ▸</div>
                       </div>
-                    `;
+                      <b style="color:${l.delta >= 0 ? "#6ee7b7" : "#fda4af"};flex-shrink:0;">${l.delta >= 0 ? `+${l.delta}` : l.delta} PT</b>
+                    </div>`;
                   })
-                  .join("")}
-              </div>
-            `
-            : ""
-        }
+                  .join("")
+          }
+        </div>
+        <button class="btn btn-gold" style="width:100%;margin-top:12px;" onclick="PartyGamesUI.closeModal()">
+          ✕ 關閉視窗
+        </button>
       `;
     },
 
     // ==================== j / m / p：歷史回顧與認證明細視窗 ====================
-    openTableHistoryModal(tableId) {
+    openTableHistoryModal(tableId, fromLedgerList = false) {
       const ctx = this.getContext();
       const table = (ctx.tables || []).find((t) => t.id === tableId);
       if (!table) {
@@ -3339,14 +4094,19 @@
           <h3>${gm.icon} 賽局歷史回顧</h3>
           <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
         </div>
-        ${window.PartyGamesUI.renderTableOutcomeReviewHtml(table, ctx)}
-        <button class="btn btn-gold" style="width:100%;margin-top:12px;" onclick="PartyGamesUI.closeModal()">
-          ✕ 關閉視窗
-        </button>
+        <div style="max-height:66vh;overflow-y:auto;">
+          ${window.PartyGamesUI.renderTableOutcomeReviewHtml(table, ctx)}
+        </div>
+        <div class="${fromLedgerList ? "grid-2-btns" : ""}" style="margin-top:12px;">
+          ${fromLedgerList ? `<button class="btn btn-secondary" onclick="PartyApp.openMyLedgerListModal()">← 返回存摺</button>` : ""}
+          <button class="btn btn-gold" style="width:100%;" onclick="PartyGamesUI.closeModal()">
+            ✕ 關閉視窗
+          </button>
+        </div>
       `;
     },
 
-    openClaimDetailModal(claimId) {
+    openClaimDetailModal(claimId, fromList = false) {
       const ctx = this.getContext();
       const claim = (ctx.claims || []).find((c) => c.id === claimId);
       if (!claim) {
@@ -3446,13 +4206,20 @@
                   .join("")
           }
         </div>
-        <button class="btn btn-gold" style="width:100%;margin-top:12px;" onclick="PartyGamesUI.closeModal()">
-          ✕ 關閉視窗
-        </button>
+        <div class="${fromList ? "grid-2-btns" : ""}" style="margin-top:12px;">
+          ${
+            fromList
+              ? `<button class="btn btn-secondary" onclick="PartyApp.${fromList === "ledger" ? "openMyLedgerListModal" : "openMyClaimsListModal"}()">← 返回清單</button>`
+              : ""
+          }
+          <button class="btn btn-gold" style="width:100%;" onclick="PartyGamesUI.closeModal()">
+            ✕ 關閉視窗
+          </button>
+        </div>
       `;
     },
 
-    openLedgerDetailModal(ledgerId) {
+    openLedgerDetailModal(ledgerId, fromList = false) {
       const ctx = this.getContext();
       const entry = (ctx.ledger || []).find((l) => l.id === ledgerId);
       if (!entry) {
@@ -3464,7 +4231,7 @@
       if (meta.tableId) {
         const tbl = (ctx.tables || []).find((t) => t.id === meta.tableId);
         if (tbl) {
-          this.openTableHistoryModal(tbl.id);
+          this.openTableHistoryModal(tbl.id, fromList);
           return;
         }
       }
@@ -3472,7 +4239,7 @@
       if (meta.claimId) {
         const clm = (ctx.claims || []).find((c) => c.id === meta.claimId);
         if (clm) {
-          this.openClaimDetailModal(clm.id);
+          this.openClaimDetailModal(clm.id, fromList ? "ledger" : false);
           return;
         }
       }
@@ -3480,19 +4247,23 @@
       if (entry.category === "badge" && String(entry.id || "").includes("chore_")) {
         const matchedClaim = (ctx.claims || []).find((c) => String(entry.id).endsWith(c.id));
         if (matchedClaim) {
-          this.openClaimDetailModal(matchedClaim.id);
+          this.openClaimDetailModal(matchedClaim.id, fromList ? "ledger" : false);
           return;
         }
       }
 
-      // 3. 主題遊戲／徽章／新年簽到禮／初始榮譽分／GM調整 完整存摺憑證回顧
+      // 3. 主題遊戲／徽章／新年簽到禮／初始榮譽分／GM調整 完整存摺憑證回顧（含投票＆順序細節！）
       const playerMap = {};
       (ctx.players || []).forEach((p) => (playerMap[p.id] = p));
+      const pName = (pid) => playerMap[pid]?.name || pid;
       let extraHtml = "";
       if (meta.sessionId) {
         const s = (ctx.themeSessions || []).find((x) => x.id === meta.sessionId);
         if (s) {
-          const tMeta = (window.ThemeGamesUI?.THEME_LIST || []).find((x) => x.id === s.theme_type) || {
+          const dynThemeList = window.ThemeGamesUI?.getDynamicThemeList
+            ? window.ThemeGamesUI.getDynamicThemeList(ctx.globalCfg)
+            : window.ThemeGamesUI?.THEME_LIST || [];
+          const tMeta = dynThemeList.find((x) => x.id === s.theme_type) || {
             icon: "🎪",
             name: s.theme_type,
           };
@@ -3500,11 +4271,137 @@
             (l) => l.meta?.sessionId === s.id && l.player_id === entry.player_id
           );
           const totalInSession = sLedgers.reduce((acc, x) => acc + (Number(x.delta) || 0), 0);
+          const st = s.state || {};
+          const partNames = (s.participants || []).map((id) => esc(pName(id))).join("、");
+
+          // e: 依據各主題遊戲類型整理「投票與順序」完整細節
+          let themeProcessHtml = "";
+          if (s.theme_type === "undercover") {
+            const targetSeq = meta.gameSeq || st.gameSeq || 1;
+            const gh = (st.gameHistory || []).find((g) => g.gameSeq === targetSeq) ||
+              (st.gameOver && (st.gameSeq || 1) === targetSeq ? st : null);
+            const rHist = (st.roundHistory || []).filter((h) => (h.gameSeq || 1) === targetSeq);
+            const isFinishedGame = Boolean(gh);
+            if (isFinishedGame && gh.roles) {
+              const roleBadgeTxt = (t) => (t === "spy" ? "😈臥底" : t === "blank" ? "⬜白板" : "🛡️平民");
+              themeProcessHtml += `
+                <div class="toast-inline" style="margin-top:8px;font-size:12px;">
+                  <div><b>🃏 全員身分揭曉</b>（平民詞：<b>${esc(gh.civWord || "")}</b> ／ 臥底詞：<b>${esc(gh.spyWord || "")}</b>）</div>
+                  <div style="margin-top:4px;line-height:1.6;">
+                    ${Object.entries(gh.roles)
+                      .map(([pid, r]) => `${esc(pName(pid))}（${roleBadgeTxt(r.type)}${r.type === "blank" ? "" : `・${esc(r.word)}`}）`)
+                      .join("、")}
+                  </div>
+                </div>
+              `;
+            }
+            if (rHist.length > 0) {
+              themeProcessHtml += `
+                <div style="margin-top:8px;">
+                  <div class="sub-label">🎙️ 各輪發言順序 ＆ 投票細節（共 ${rHist.length} 輪）：</div>
+                  ${rHist
+                    .map((h) => {
+                      const spk = (h.speakOrder || []).map((id, i) => `${i + 1}.${esc(pName(id))}`).join(" ➜ ");
+                      const tallyTxt = (h.tally || []).map((x) => `${esc(pName(x.pid))} ${x.cnt}票`).join("、");
+                      const voteTxt = isFinishedGame
+                        ? (h.votes || [])
+                            .map((v) => `${esc(pName(v.voterId))} ➜ ${esc(pName(v.targetId))}`)
+                            .join("、")
+                        : "（本局進行中，結束後公開誰投誰明細）";
+                      return `<div class="toast-inline" style="margin-top:5px;font-size:11.5px;line-height:1.55;">
+                        <div><b>第 ${h.round} 輪</b>${h.tied ? "（⚖️平手重投）" : h.eliminatedId ? ` ➜ 淘汰 <b>${esc(pName(h.eliminatedId))}</b>` : ""}</div>
+                        <div class="muted-xs">🎙️ 順序：${spk || "--"}</div>
+                        ${tallyTxt ? `<div class="muted-xs">📊 票數：${tallyTxt}</div>` : ""}
+                        <div class="muted-xs">🗳️ 投票：${voteTxt || "無人投票"}</div>
+                      </div>`;
+                    })
+                    .join("")}
+                </div>
+              `;
+            }
+          } else if (s.theme_type === "poll_minority") {
+            const pHist = (st.roundHistory || []).filter((h) => !meta.stepKey || h.stepKey === meta.stepKey);
+            const showHist = pHist.length > 0 ? pHist : (st.roundHistory || []);
+            if (showHist.length > 0) {
+              themeProcessHtml += `
+                <div style="margin-top:8px;">
+                  <div class="sub-label">🗳️ 匿名票選結果細節：</div>
+                  ${showHist
+                    .map((h) => {
+                      const tStr = (h.tally || [])
+                        .map((x, idx) => `#${idx + 1} ${esc(pName(x.pid))}(${x.cnt}票)`)
+                        .join(" ｜ ");
+                      return `<div class="toast-inline" style="margin-top:5px;font-size:11.5px;line-height:1.55;">
+                        <div><b>Q${h.roundSeq || ""}：${esc(h.question || "")}</b></div>
+                        <div class="muted-xs">📊 票數順位：${tStr || "無票"}（共 ${h.totalVotes || 0} 票）</div>
+                      </div>`;
+                    })
+                    .join("")}
+                </div>
+              `;
+            }
+          } else if (s.theme_type === "wavelength") {
+            const wHist = (st.roundHistory || []).filter((h) => !meta.stepKey || h.stepKey === meta.stepKey);
+            const showHist = wHist.length > 0 ? wHist : (st.roundHistory || []);
+            if (showHist.length > 0) {
+              themeProcessHtml += `
+                <div style="margin-top:8px;">
+                  <div class="sub-label">📡 各輪刻度猜測順位：</div>
+                  ${showHist
+                    .map((h) => {
+                      const gStr = (h.guesses || [])
+                        .map((g, i) => `${i + 1}.${esc(pName(g.playerId))} 猜${g.val}(差${g.diff}, +${g.pts})`)
+                        .join(" ｜ ");
+                      return `<div class="toast-inline" style="margin-top:5px;font-size:11.5px;line-height:1.55;">
+                        <div><b>第 ${h.roundSeq || 1} 輪</b>｜發訊員：${esc(pName(h.presenterId))}｜靶心：<b>${h.target}</b></div>
+                        <div class="muted-xs">🎯 順位：${gStr || "--"}</div>
+                      </div>`;
+                    })
+                    .join("")}
+                </div>
+              `;
+            }
+          } else if (s.theme_type === "share_2026_2027") {
+            const shHist = (st.roundHistory || []).filter((h) => !meta.stepKey || h.stepKey === meta.stepKey);
+            const showHist = shHist.length > 0 ? shHist : (st.roundHistory || []);
+            if (showHist.length > 0) {
+              themeProcessHtml += `
+                <div style="margin-top:8px;">
+                  <div class="sub-label">🌟 題目與大家盲猜紀錄：</div>
+                  ${showHist
+                    .map((h) => {
+                      const gStr = (h.guesses || [])
+                        .map((g) => `${esc(pName(g.playerId))} 猜主人:${esc(pName(g.ownerPick))}(+${g.pts})`)
+                        .join("、");
+                      return `<div class="toast-inline" style="margin-top:5px;font-size:11.5px;line-height:1.55;">
+                        <div><b>【${esc(h.year || "")}】${esc(h.story || "")}</b>（題主：${esc(pName(h.ownerId))}）</div>
+                        <div class="muted-xs">✅ 真細節：${esc(h.trueOption || "")}</div>
+                        ${gStr ? `<div class="muted-xs">🗳️ 投票：${gStr}</div>` : ""}
+                      </div>`;
+                    })
+                    .join("")}
+                </div>
+              `;
+            }
+          } else if (s.theme_type === "physical_6stages" && st.stageWinners) {
+            const stgStr = Object.entries(st.stageWinners)
+              .filter(([, col]) => col === "red" || col === "blue")
+              .map(([no, col]) => `第${no}關:${col === "red" ? "🔴紅隊" : "🔵藍隊"}`)
+              .join(" ｜ ");
+            if (stgStr) {
+              themeProcessHtml += `<div class="toast-inline" style="margin-top:8px;font-size:12px;">🏓 各關勝負：${stgStr}</div>`;
+            }
+          } else if (s.theme_type === "find_figurine" && st.winnerBanner) {
+            themeProcessHtml += `<div class="toast-inline" style="margin-top:8px;font-size:12px;">🏃‍♂️ ${esc(st.winnerBanner)}</div>`;
+          }
+
           extraHtml = `
             <div class="section-card" style="margin-top:10px;">
               <div class="sub-label">${tMeta.icon} 所屬主題場次：【${esc(tMeta.name)}】</div>
-              <div class="muted-xs" style="margin-top:4px;">參與人數：${(s.participants || []).length} 人 ｜ 你在本場累積共拿 <b class="gold-text">+${totalInSession} PT</b>（${sLedgers.length} 筆得分）</div>
-              <div style="margin-top:8px;max-height:180px;overflow-y:auto;">
+              <div class="muted-xs" style="margin-top:4px;">參與夥伴（${(s.participants || []).length} 人）：${partNames || "--"}</div>
+              <div class="muted-xs" style="margin-top:3px;">你在本場累積共拿 <b class="gold-text">+${totalInSession} PT</b>（${sLedgers.length} 筆得分）</div>
+              ${themeProcessHtml}
+              <div style="margin-top:8px;max-height:150px;overflow-y:auto;">
                 ${sLedgers
                   .map(
                     (sl) => `<div class="history-row" style="font-size:12px;">
@@ -3561,23 +4458,28 @@
           <h3>📜 積分存摺明細回顧</h3>
           <button class="btn-close" onclick="PartyGamesUI.closeModal()">✕</button>
         </div>
-        <div class="section-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span class="scene-pill pill-cyan">${esc(categoryNames[entry.category] || entry.category || "積分紀錄")}</span>
-            <b style="font-size:18px;color:${entry.delta >= 0 ? "#6ee7b7" : "#fda4af"};">
-              ${entry.delta >= 0 ? `+${entry.delta}` : entry.delta} PT
-            </b>
+        <div style="max-height:66vh;overflow-y:auto;">
+          <div class="section-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="scene-pill pill-cyan">${esc(categoryNames[entry.category] || entry.category || "積分紀錄")}</span>
+              <b style="font-size:18px;color:${entry.delta >= 0 ? "#6ee7b7" : "#fda4af"};">
+                ${entry.delta >= 0 ? `+${entry.delta}` : entry.delta} PT
+              </b>
+            </div>
+            <div style="font-size:15px;font-weight:800;margin-top:8px;">${esc(entry.reason)}</div>
+            <div class="muted-xs" style="margin-top:8px;line-height:1.6;">
+              <div>🕒 入帳時間：<b>${esc(this.formatFullTime(entry.created_at))}</b></div>
+              <div>📅 歸屬活動日：${esc(entry.day_key || "--")}</div>
+            </div>
           </div>
-          <div style="font-size:15px;font-weight:800;margin-top:8px;">${esc(entry.reason)}</div>
-          <div class="muted-xs" style="margin-top:8px;line-height:1.6;">
-            <div>🕒 入帳時間：<b>${esc(this.formatFullTime(entry.created_at))}</b></div>
-            <div>📅 歸屬活動日：${esc(entry.day_key || "--")}</div>
-          </div>
+          ${extraHtml}
         </div>
-        ${extraHtml}
-        <button class="btn btn-gold" style="width:100%;margin-top:12px;" onclick="PartyGamesUI.closeModal()">
-          ✕ 關閉視窗
-        </button>
+        <div class="${fromList ? "grid-2-btns" : ""}" style="margin-top:12px;">
+          ${fromList ? `<button class="btn btn-secondary" onclick="PartyApp.openMyLedgerListModal()">← 返回存摺</button>` : ""}
+          <button class="btn btn-gold" style="width:100%;" onclick="PartyGamesUI.closeModal()">
+            ✕ 關閉視窗
+          </button>
+        </div>
       `;
     },
 
@@ -3615,139 +4517,132 @@
 
     async handleProfileAvatarUpload(inputEl) {
       const file = inputEl && inputEl.files && inputEl.files[0];
-      const ctx = this.getContext();
-      if (!file || !ctx.me) return;
       try {
-        this.toast("📷 正在壓縮上傳大頭貼…");
-        const url = await window.PartyDB.uploadAvatar(file);
-        await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
-          avatar: url,
+        return await window.PartyDB.withLock("my_avatar", async () => {
+          const ctx = this.getContext();
+          if (!file || !ctx.me) return;
+          try {
+            this.toast("📷 正在壓縮上傳大頭貼…");
+            const url = await window.PartyDB.uploadAvatar(file);
+            await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
+              avatar: url,
+            });
+            window.PartyGamesUI.closeModal();
+            window.PartyFX.haptic("medium");
+            this.toast("✨ 已更新個人照片大頭貼！");
+            await this.refreshAll();
+          } catch (e) {
+            this.toast((e && e.message) || "照片上傳失敗，請重試！");
+          }
         });
-        window.PartyGamesUI.closeModal();
-        window.PartyFX.haptic("medium");
-        this.toast("✨ 已更新個人照片大頭貼！");
-        await this.refreshAll();
-      } catch (e) {
-        this.toast("照片上傳失敗，請重試！");
+      } finally {
+        if (inputEl) inputEl.value = "";
       }
     },
 
     async selectMyEmojiAvatar(emoji) {
-      const ctx = this.getContext();
-      if (!ctx.me) return;
-      await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
-        avatar: emoji,
+      return window.PartyDB.withLock("my_avatar", async () => {
+        const ctx = this.getContext();
+        if (!ctx.me) return;
+        try {
+          await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
+            avatar: emoji,
+          });
+          window.PartyGamesUI.closeModal();
+          window.PartyFX.haptic("medium");
+          this.toast(`✨ 已更換頭貼為 ${emoji}！`);
+          await this.refreshAll();
+        } catch (_) {
+          this.toast("⚠️ 網路不穩，頭貼更新失敗，請重試！");
+        }
       });
-      window.PartyGamesUI.closeModal();
-      window.PartyFX.haptic("medium");
-      this.toast(`✨ 已更換頭貼為 ${emoji}！`);
-      await this.refreshAll();
     },
 
     async saveMyShareCards() {
-      const ctx = this.getContext();
-      const v = (id) => document.getElementById(id)?.value.trim() || "";
-      const s26 = {
-        story: v("sh26-story"),
-        trueFact: v("sh26-true"),
-        fakeFacts: [
-          v("sh26-f1") || "其實那天還遇到明星",
-          v("sh26-f2") || "結果花了三倍預算",
-          v("sh26-f3") || "最後是靠猜拳決定的",
-        ],
-      };
-      const s27 = {
-        story: v("sh27-story"),
-        trueFact: v("sh27-true"),
-        fakeFacts: [
-          v("sh27-f1") || "已經偷偷報名繳費了",
-          v("sh27-f2") || "是為了跟朋友約好挑戰成功吃大餐",
-          v("sh27-f3") || "準備拉在場某個人一起去",
-        ],
-      };
-      if (!s26.story || !s26.trueFact || !s27.story || !s27.trueFact) {
-        this.toast("請至少填寫 2026 與 2027 的「故事/願望標題」與「1 個真實細節」！");
-        return;
-      }
-      const allTexts = [
-        s26.story,
-        s26.trueFact,
-        ...s26.fakeFacts,
-        s27.story,
-        s27.trueFact,
-        ...s27.fakeFacts,
-      ];
-      if (allTexts.some((txt) => this.containsObjectionableText(txt))) {
-        this.toast("🚫 分享內容包含不雅或違規字詞，請修改後再儲存！");
-        return;
-      }
-      await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
-        share_2026: s26,
-        share_2027: s27,
+      return window.PartyDB.withLock("save_share_cards", async () => {
+        const ctx = this.getContext();
+        if (!ctx.me) return;
+        const v = (id) => document.getElementById(id)?.value.trim() || "";
+        const s26 = {
+          story: v("sh26-story"),
+          trueFact: v("sh26-true"),
+          fakeFacts: [
+            v("sh26-f1") || "其實那天還遇到明星",
+            v("sh26-f2") || "結果花了三倍預算",
+            v("sh26-f3") || "最後是靠猜拳決定的",
+          ],
+        };
+        const s27 = {
+          story: v("sh27-story"),
+          trueFact: v("sh27-true"),
+          fakeFacts: [
+            v("sh27-f1") || "已經偷偷報名繳費了",
+            v("sh27-f2") || "是為了跟朋友約好挑戰成功吃大餐",
+            v("sh27-f3") || "準備拉在場某個人一起去",
+          ],
+        };
+        const lbA = ctx.globalCfg?.shareLabelA || "2026 回顧";
+        const lbB = ctx.globalCfg?.shareLabelB || "2027 展望";
+        if (!s26.story || !s26.trueFact || !s27.story || !s27.trueFact) {
+          this.toast(`請至少填寫 ${lbA} 與 ${lbB} 的「故事/願望標題」與「1 個真實細節」！`);
+          return;
+        }
+        const allTexts = [
+          s26.story,
+          s26.trueFact,
+          ...s26.fakeFacts,
+          s27.story,
+          s27.trueFact,
+          ...s27.fakeFacts,
+        ];
+        if (allTexts.some((txt) => this.containsObjectionableText(txt))) {
+          this.toast("🚫 分享內容包含不雅或違規字詞，請修改後再儲存！");
+          return;
+        }
+        await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
+          share_2026: s26,
+          share_2027: s27,
+        });
+        document.querySelectorAll("[data-dirty]").forEach((el) => delete el.dataset.dirty);
+        this._forceCloseDetailKey = "share-form";
+        window.PartyFX.playTone("bell");
+        this.toast(`✅ ${lbA} & ${lbB} 分享卡已加密儲存！`);
+        await this.refreshAll();
       });
-      document.querySelectorAll("[data-dirty]").forEach((el) => delete el.dataset.dirty);
-      window.PartyFX.playTone("bell");
-      this.toast("✅ 2026 & 2027 分享卡已加密儲存！");
-      await this.refreshAll();
     },
 
     async testPushAndSound() {
-      const ctx = this.getContext();
-      if (!ctx.me) return;
-      // 1. 立即於點擊手勢當下解鎖音效並播放勝利鈴聲＋重震動回饋（100% 相容 Android & iOS！）
-      window.PartyFX.unlockAudio();
-      window.PartyFX.playTone("win");
-      window.PartyFX.haptic("heavy");
-      // 先讓測試鈴聲完整播完，再彈出系統推播橫幅（避免 iOS 通知搶走音訊焦點）
-      await new Promise((r) => setTimeout(r, 650));
-      try {
-        await window.PartyFX.notify(
-          "🎉 跨年英雄紀元推播測試成功！",
-          `${ctx.me.name}，你的手機通知橫幅與派對音效皆已就緒！`,
-          { action: "open_stage" }
-        );
-      } catch (_) {}
-      await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
-        push_tested: true,
+      return window.PartyDB.withLock("test_push_sound", async () => {
+        const ctx = this.getContext();
+        if (!ctx.me) return;
+        // 1. 先請求系統通知權限（確保 Android 13+ POST_NOTIFICATIONS 已授權）再播放音效＋震動
+        try {
+          await window.PartyFX.requestNotifyPermission();
+        } catch (_) {}
+        window.PartyFX.unlockAudio();
+        window.PartyFX.playTone("win");
+        window.PartyFX.haptic("heavy");
+        // 先讓測試鈴聲完整播完，再彈出系統推播橫幅（避免 iOS 通知搶走音訊焦點）
+        await new Promise((r) => setTimeout(r, 650));
+        try {
+          await window.PartyFX.notify(
+            "🎉 跨年英雄紀元推播測試成功！",
+            `${ctx.me.name}，你的手機通知橫幅與派對音效皆已就緒！`,
+            { action: "open_stage" }
+          );
+        } catch (_) {}
+        await window.PartyDB.update("players", `id=eq.${encodeURIComponent(ctx.me.id)}`, {
+          push_tested: true,
+        });
+        this.toast("✅ 測試音效與系統推播通知已發送！");
+        await this.refreshAll();
       });
-      this.toast("✅ 測試音效與系統推播通知已發送！");
-      await this.refreshAll();
-    },
-
-    startPracticeReaction() {
-      this.reactionTestState = {
-        phase: "wait",
-        fireAt: performance.now() + 2000 + Math.random() * 2500,
-        lastMs: null,
-      };
-      this.render();
-      clearTimeout(this._pracTimer);
-      this._pracTimer = setTimeout(() => {
-        if (this.reactionTestState.phase === "wait") {
-          this.reactionTestState.phase = "fire";
-          window.PartyFX.playTone("fire");
-          window.PartyFX.haptic("heavy");
-          this.render();
-        }
-      }, this.reactionTestState.fireAt - performance.now());
-    },
-
-    tapPracticeReaction() {
-      clearTimeout(this._pracTimer);
-      if (this.reactionTestState.phase === "wait") {
-        this.reactionTestState = { phase: "idle", fireAt: 0, lastMs: -1 };
-      } else if (this.reactionTestState.phase === "fire") {
-        const ms = Math.max(1, Math.round(performance.now() - this.reactionTestState.fireAt));
-        this.reactionTestState = { phase: "idle", fireAt: 0, lastMs: ms };
-      }
-      window.PartyFX.haptic("medium");
-      this.render();
     },
 
     // --- 隱藏任務抽卡／重抽／鎖定／申請認證 ---
     async ensureTodayMissions() {
       const ctx = this.getContext();
-      const dayKey = ctx.globalCfg?.activeDayKey || "2026-12-31";
+      const dayKey = this.getEffectiveDayKey(ctx);
       const completedIds = (ctx.claims || [])
         .filter((c) => c.applicant_id === ctx.me.id && c.mission_card_id && c.status !== "rejected")
         .map((c) => c.mission_card_id);
@@ -3770,41 +4665,73 @@
     },
 
     async rerollSingleMission(cardIdx) {
-      const ctx = this.getContext();
-      const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
-      const mid = `${ctx.me.id}_${dayKey}`;
-      const myM = (ctx.missions || []).find((m) => m.id === mid);
-      if (!myM || myM.locked) return;
-      if ((myM.rerolls_used || 0) >= (g.maxMissionRerollsPerDay || 3)) {
-        this.toast("今日免費重抽次數已用完！");
-        return;
-      }
-      const excludeIds = new Set([
-        ...(myM.cards || []).map((c) => c.id),
-        ...(ctx.claims || [])
-          .filter((c) => c.applicant_id === ctx.me.id && c.mission_card_id)
-          .map((c) => c.mission_card_id),
-      ]);
-      const fresh = window.PartyEngine.drawMissionCards(
-        ctx.questionBanks,
-        [...excludeIds],
-        1
-      )[0];
-      if (!fresh) return;
-      const nextCards = [...(myM.cards || [])];
-      nextCards[cardIdx] = fresh;
-      await window.PartyDB.update("missions", `id=eq.${encodeURIComponent(mid)}`, {
-        cards: nextCards,
-        rerolls_used: (myM.rerolls_used || 0) + 1,
+      return window.PartyDB.withLock("reroll_msn", async () => {
+        const ctx = this.getContext();
+        const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
+        if (g.seasonStatus === "settled" || g.seasonStatus === "settling" || ctx.sceneInfo?.scene === "viewer") {
+          this.toast("🏆 活動已進入終局結算，無法再重抽任務囉！");
+          return;
+        }
+        const dayKey = this.getEffectiveDayKey(ctx);
+        const mid = `${ctx.me.id}_${dayKey}`;
+        const maxRerolls = g.maxMissionRerollsPerDay || 3;
+        let outOfRerolls = false;
+        const tx = await window.PartyDB.transactRow("missions", mid, (cur) => {
+          outOfRerolls = false;
+          if (!cur || cur.locked) return undefined;
+          if ((cur.rerolls_used || 0) >= maxRerolls) {
+            outOfRerolls = true;
+            return undefined;
+          }
+          const handIds = new Set((cur.cards || []).map((c) => c.id));
+          const excludeIds = new Set([
+            ...handIds,
+            ...(ctx.claims || [])
+              .filter((c) => c.applicant_id === ctx.me.id && c.mission_card_id && c.status !== "rejected")
+              .map((c) => c.mission_card_id),
+          ]);
+          let fresh = window.PartyEngine.drawMissionCards(
+            ctx.questionBanks,
+            [...excludeIds],
+            1
+          )[0];
+          // 題庫偏少時即使排除歷史已完成張數後見底，也絕不可抽到與手上其他卡片重複的 ID！
+          if (!fresh || handIds.has(fresh.id)) {
+            fresh = window.PartyEngine.drawMissionCards(
+              ctx.questionBanks,
+              [...handIds],
+              1
+            )[0];
+          }
+          if (!fresh || handIds.has(fresh.id)) return undefined;
+          const nextCards = [...(cur.cards || [])];
+          nextCards[cardIdx] = fresh;
+          cur.cards = nextCards;
+          cur.rerolls_used = (cur.rerolls_used || 0) + 1;
+          return cur;
+        });
+        if (outOfRerolls) {
+          this.toast("今日免費重抽次數已用完！");
+        } else if (tx.committed) {
+          window.PartyFX.haptic("medium");
+        }
+        await this.refreshAll();
       });
-      window.PartyFX.haptic("medium");
-      await this.refreshAll();
+    },
+
+    confirmLockMyMissions() {
+      this.confirmModal(
+        "🔒 鎖定今日 3 張隱藏任務？",
+        "鎖定後今天就不能再重抽替換囉！\n確定要選這 3 張任務正式開始行動嗎？",
+        "🔒 確定鎖定開解",
+        () => this.lockMyMissions(),
+        false
+      );
     },
 
     async lockMyMissions() {
       const ctx = this.getContext();
-      const dayKey = ctx.globalCfg?.activeDayKey || "2026-12-31";
+      const dayKey = this.getEffectiveDayKey(ctx);
       const mid = `${ctx.me.id}_${dayKey}`;
       await window.PartyDB.update("missions", `id=eq.${encodeURIComponent(mid)}`, {
         locked: true,
@@ -3816,7 +4743,7 @@
 
     openMissionClaimModal(cardId) {
       const ctx = this.getContext();
-      const dayKey = ctx.globalCfg?.activeDayKey || "2026-12-31";
+      const dayKey = this.getEffectiveDayKey(ctx);
       const myM = (ctx.missions || []).find((m) => m.id === `${ctx.me.id}_${dayKey}`);
       const card = (myM?.cards || []).find((c) => c.id === cardId);
       if (!card) return;
@@ -3864,7 +4791,7 @@
             : ""
         }
 
-        <button class="btn btn-gold" style="width:100%;" onclick="PartyApp.submitMissionClaim('${esc(card.id)}','${esc(card.tag)}', ${Boolean(card.needPhoto)})">
+        <button class="btn btn-gold" style="width:100%;" onclick="PartyApp.submitMissionClaim('${escJsAttr(card.id)}','${escJsAttr(card.tag)}', ${Boolean(card.needPhoto)})">
           📨 送出請當事人＆見證人按確認
         </button>
       `;
@@ -3891,6 +4818,11 @@
     async submitMissionClaim(cardId, cardTag, needPhoto) {
       return window.PartyDB.withLock(`msn_claim_${cardId}`, async () => {
         const ctx = this.getContext();
+        if (ctx.globalCfg?.seasonStatus === "settled" || ctx.globalCfg?.seasonStatus === "settling" || ctx.sceneInfo?.scene === "viewer") {
+          this.toast("🏆 活動已進入終局結算鎖定，無法再申請任務積分！");
+          window.PartyGamesUI.closeModal();
+          return;
+        }
         const targetId = document.getElementById("clm-target")?.value || "";
         const witnessIds = [...document.querySelectorAll(".msn-wit-chk:checked")]
           .map((el) => el.value)
@@ -3910,7 +4842,7 @@
         }
 
         const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-        const dayKey = g.activeDayKey || "2026-12-31";
+        const dayKey = this.getEffectiveDayKey(ctx);
         const myM = (ctx.missions || []).find((m) => m.id === `${ctx.me.id}_${dayKey}`);
         const cardObj = (myM?.cards || []).find((c) => c.id === cardId);
 
@@ -3934,6 +4866,8 @@
           return;
         }
         const claimId = `clm_${ctx.me.id}_${cardId}_${dayKey}`;
+        const claimCreatedAt = new Date(window.PartyDB.serverNowMs).toISOString();
+        const claimKey = `${claimId}_${claimCreatedAt}`;
 
         await window.PartyDB.upsert(
           "claims",
@@ -3952,11 +4886,22 @@
               day_key: dayKey,
               mission_card_id: cardId,
               status: "pending",
+              created_at: claimCreatedAt,
             },
           ],
           { ignoreDuplicates: true }
         );
 
+        window.PartyDB.pushNotifEvent({
+          kind: "claim_new",
+          actorId: ctx.me.id,
+          targetIds: [...new Set([targetId, ...witnessIds].filter(Boolean))],
+          title: "🕵️ 收到好友認證請求！",
+          body: `${ctx.me.name || "朋友"} 請你幫忙確認「隱藏任務【${cardTag}】」，點此直接幫他認證！`,
+          payload: { action: "verify_claim", claimId, claimKey },
+          dedupBucket: "claims",
+          dedupKey: claimKey,
+        });
         window.PartyGamesUI.closeModal();
         window.PartyFX.playTone("bell");
         this.toast("📨 已送出認證請求！若選錯人可於通過前點「撤回重選見證人」！");
@@ -4017,32 +4962,35 @@
       });
     },
 
-    // --- 民宿神隊友 & 晨間陽光鳥申請 ---
+    // --- 民宿神隊友 & 晨間陽光鳥申請（神隊友 08:00 刷新；晨間陽光鳥嚴格限 06:30～09:00 自然日每日 1 次！） ---
     openChoreClaimModal(badgeCode) {
       const ctx = this.getContext();
+      if (!ctx?.me) return;
       const badge = CFG.BADGE_CATALOG.find((b) => b.code === badgeCode);
       if (!badge) return;
-      const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
-      const effNowMs = window.PartyEngine.getEffectiveNowMs(g, window.PartyDB.serverNowMs);
-      const todayCalDate = window.PartyEngine.taipeiParts(effNowMs).dateKey;
+      const isMb = badgeCode === "morning_bird";
+      const mbInfo = this.getMorningBirdWindowInfo(ctx);
+      if (isMb && !mbInfo.open) {
+        this.toast(`⏰【晨間陽光鳥】僅限每天早上 06:30～09:00 開放打卡喔（目前 ${mbInfo.timeStr}）！`);
+        return;
+      }
+      const dayKey = isMb ? mbInfo.calDate : this.getEffectiveDayKey(ctx);
 
-      const validClaims = (ctx.claims || []).filter(
+      const todayClaims = (ctx.claims || []).filter(
         (c) =>
           c.applicant_id === ctx.me.id &&
           c.badge_code === badgeCode &&
-          c.status !== "rejected"
+          c.status !== "rejected" &&
+          (isMb
+            ? this.getMorningBirdCalDate(c, dayKey) === dayKey
+            : (c.day_key || this.getMorningBirdCalDate(c, dayKey)) === dayKey)
       );
-      const totalLimit = badge.maxCount || (badgeCode === "morning_bird" ? 3 : 2);
-      if (validClaims.length >= totalLimit) {
-        this.toast(`【${badge.name}】已達全程領取上限（${totalLimit} 次）囉！`);
-        return;
-      }
-      if (
-        badgeCode === "morning_bird" &&
-        validClaims.some((c) => this.getMorningBirdCalDate(c, dayKey) === todayCalDate)
-      ) {
-        this.toast(`🌅 今天（${todayCalDate}）已經申請過【${badge.name}】囉（每日限 1 次）！`);
+      if (todayClaims.length >= (badge.dailyLimit || 1)) {
+        this.toast(
+          isMb
+            ? `✅ 今日（${dayKey}）已申請過【${badge.name}】囉（每日早上限領 1 次）！`
+            : `✅ 今日（${dayKey}）已申請過【${badge.name}】囉（每日限領 1 次，明日 08:00 刷新）！`
+        );
         return;
       }
 
@@ -4092,8 +5040,20 @@
     async submitChoreClaim(badgeCode) {
       return window.PartyDB.withLock(`chore_claim_${badgeCode}`, async () => {
         const ctx = this.getContext();
+        if (ctx.globalCfg?.seasonStatus === "settled" || ctx.globalCfg?.seasonStatus === "settling" || ctx.sceneInfo?.scene === "viewer") {
+          this.toast("🏆 活動已進入終局結算鎖定，無法再申請打卡積分！");
+          window.PartyGamesUI.closeModal();
+          return;
+        }
         const badge = CFG.BADGE_CATALOG.find((b) => b.code === badgeCode);
         if (!badge) return;
+        const isMb = badgeCode === "morning_bird";
+        const mbInfo = this.getMorningBirdWindowInfo(ctx);
+        if (isMb && !mbInfo.open) {
+          this.toast(`⏰【晨間陽光鳥】僅限每天早上 06:30～09:00 開放打卡喔（目前 ${mbInfo.timeStr}）！`);
+          window.PartyGamesUI.closeModal();
+          return;
+        }
         const checked = [...document.querySelectorAll(".chore-wit-chk:checked")].map((el) => el.value);
         if (checked.length < badge.needWitness) {
           this.toast(`請至少勾選 ${badge.needWitness} 位夥伴幫忙認證！`);
@@ -4104,57 +5064,73 @@
           return;
         }
         const note = document.getElementById("chore-note")?.value.trim() || "";
-        const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-        const dayKey = g.activeDayKey || "2026-12-31";
-        const effNowMs = window.PartyEngine.getEffectiveNowMs(g, window.PartyDB.serverNowMs);
-        const todayCalDate = window.PartyEngine.taipeiParts(effNowMs).dateKey;
+        if (note && this.containsObjectionableText(note)) {
+          this.toast("⚠️ 備註內容含不適當字詞，請修改後再送出！");
+          return;
+        }
+        const dayKey = isMb ? mbInfo.calDate : this.getEffectiveDayKey(ctx);
         const freshClaims = await window.PartyDB.select(
           "claims",
           `applicant_id=eq.${encodeURIComponent(ctx.me.id)}`,
           { forceNetwork: true }
         ).catch(() => ctx.claims || []);
-        const validClaims = (freshClaims || []).filter(
+        const todayClaims = (freshClaims || []).filter(
           (c) =>
             c.applicant_id === ctx.me.id &&
             c.badge_code === badgeCode &&
-            c.status !== "rejected"
+            c.status !== "rejected" &&
+            (isMb
+              ? this.getMorningBirdCalDate(c, dayKey) === dayKey
+              : (c.day_key || this.getMorningBirdCalDate(c, dayKey)) === dayKey)
         );
-        const totalLimit = badge.maxCount || (badgeCode === "morning_bird" ? 3 : 2);
-        if (validClaims.length >= totalLimit) {
-          this.toast(`【${badge.name}】已達全程領取上限（${totalLimit} 次）囉！`);
+        if (todayClaims.length >= (badge.dailyLimit || 1)) {
+          this.toast(
+            isMb
+              ? `✅ 今日（${dayKey}）已申請過【${badge.name}】囉（每日早上限領 1 次）！`
+              : `✅ 今日（${dayKey}）已申請過【${badge.name}】囉（每日限領 1 次，明日 08:00 刷新）！`
+          );
           window.PartyGamesUI.closeModal();
           await this.refreshAll();
           return;
         }
-        if (
-          badgeCode === "morning_bird" &&
-          validClaims.some((c) => this.getMorningBirdCalDate(c, dayKey) === todayCalDate)
-        ) {
-          this.toast(`🌅 今天（${todayCalDate}）已經申請過【${badge.name}】囉（每日限 1 次）！`);
-          window.PartyGamesUI.closeModal();
-          await this.refreshAll();
-          return;
-        }
-        const cid = `chore_${badgeCode}_${ctx.me.id}_${Date.now()}`;
+        const cid = `chore_${badgeCode}_${ctx.me.id}_${dayKey}`;
+        const choreCreatedAt = new Date(window.PartyDB.serverNowMs).toISOString();
+        const choreKey = `${cid}_${choreCreatedAt}`;
+        const choreTitle = `${badge.name}${note ? `（${note}）` : ""}`;
 
-        await window.PartyDB.upsert("claims", [
-          {
-            id: cid,
-            claim_type: badgeCode === "morning_bird" ? "morning_bird" : "chore_badge",
-            badge_code: badgeCode,
-            applicant_id: ctx.me.id,
-            title: `${badge.name}${note ? `（${note}）` : ""}`,
-            points: badge.points,
-            target_id: null,
-            witness_ids: checked,
-            required_approvals: badge.needWitness,
-            photo_url: badge.needLineAlbumCheck ? "LINE_ALBUM" : "",
-            day_key: dayKey,
-            calendar_date: todayCalDate,
-            status: "pending",
-          },
-        ]);
+        await window.PartyDB.upsert(
+          "claims",
+          [
+            {
+              id: cid,
+              claim_type: isMb ? "morning_bird" : "chore_badge",
+              badge_code: badgeCode,
+              applicant_id: ctx.me.id,
+              title: choreTitle,
+              points: badge.points,
+              target_id: null,
+              witness_ids: checked,
+              required_approvals: badge.needWitness,
+              photo_url: badge.needLineAlbumCheck ? "LINE_ALBUM" : "",
+              day_key: dayKey,
+              calendar_date: mbInfo.calDate,
+              status: "pending",
+              created_at: choreCreatedAt,
+            },
+          ],
+          { ignoreDuplicates: true }
+        );
 
+        window.PartyDB.pushNotifEvent({
+          kind: "claim_new",
+          actorId: ctx.me.id,
+          targetIds: [...new Set(checked.filter(Boolean))],
+          title: "🕵️ 收到好友認證請求！",
+          body: `${ctx.me.name || "朋友"} 請你幫忙確認「${choreTitle}」，點此直接幫他認證！`,
+          payload: { action: "verify_claim", claimId: cid, claimKey: choreKey },
+          dedupBucket: "claims",
+          dedupKey: choreKey,
+        });
         window.PartyGamesUI.closeModal();
         window.PartyFX.playTone("bell");
         this.toast("🙌 已發送認證請求！");
@@ -4166,6 +5142,11 @@
     async approveClaim(claimId, role) {
       return window.PartyDB.withLock(`approve_clm_${claimId}`, async () => {
         const ctx = this.getContext();
+        if (ctx.globalCfg?.seasonStatus === "settled" || ctx.globalCfg?.seasonStatus === "settling" || ctx.sceneInfo?.scene === "viewer") {
+          this.toast("🏆 活動已完成終局結算並永久鎖定，無法再異動積分！");
+          await this.refreshAll();
+          return;
+        }
         const nowIso = new Date(window.PartyDB.serverNowMs).toISOString();
 
         // 1. 強制從雲端抓取最新 claim，絕不讀過期快取！
@@ -4207,15 +5188,24 @@
         );
         const approverIds = new Set((approvals || []).map((a) => a.approver_id));
 
+        const validWitnessSet =
+          Array.isArray(claim.witness_ids) && claim.witness_ids.length > 0
+            ? new Set(claim.witness_ids)
+            : null;
         let passed = false;
         if (claim.claim_type === "hidden_mission") {
           const hasTarget = claim.target_id && approverIds.has(claim.target_id);
           const witnessApproved = [...approverIds].filter(
-            (id) => id !== claim.target_id && id !== claim.applicant_id
+            (id) =>
+              id !== claim.target_id &&
+              id !== claim.applicant_id &&
+              (!validWitnessSet || validWitnessSet.has(id))
           );
           passed = Boolean(hasTarget && witnessApproved.length >= 1);
         } else {
-          const validApprovers = [...approverIds].filter((id) => id !== claim.applicant_id);
+          const validApprovers = [...approverIds].filter(
+            (id) => id !== claim.applicant_id && (!validWitnessSet || validWitnessSet.has(id))
+          );
           passed = validApprovers.length >= (claim.required_approvals || 1);
         }
 
@@ -4235,12 +5225,12 @@
             return cur;
           });
 
-          const settledClaim = tx.snapshot || claim;
-          const settledAt = settledClaim.approved_at || nowIso;
-          const finalApprovals = settledClaim.approvals_snapshot || approvalsSnapshot;
+          const settledClaim = tx.snapshot || (tx.committed ? claim : null);
+          const settledAt = settledClaim?.approved_at || nowIso;
+          const finalApprovals = settledClaim?.approvals_snapshot || approvalsSnapshot;
 
           // 冪等確保積分與徽章 100% 立即寫入 ledger 與後台（即使前一台手機中途斷網也會自動補齊，且絕不重複發分！）
-          if (tx.committed || settledClaim.status === "approved") {
+          if (tx.committed || settledClaim?.status === "approved") {
             if (claim.badge_code) {
               await window.PartyEngine.awardBadgeOnce(
                 `${claim.badge_code}_${claimId}`,
@@ -4282,12 +5272,45 @@
                 { ignoreDuplicates: true }
               );
             }
+            if (tx.committed) {
+              window.PartyDB.pushNotifEvent({
+                kind: "claim_approved",
+                actorId: ctx.me.id,
+                targetIds: [claim.applicant_id],
+                title: `🎉 認證通過！+${claim.points} PT 已入帳！`,
+                body: `你的「${claim.title}」已完成見證認證，點此查看入帳與明細！`,
+                payload: { action: "open_claim_detail", claimId: claim.id },
+                dedupBucket: "approvedClaims",
+                dedupKey: claim.id,
+              });
+            }
+            window.PartyFX.playTone("win");
+            this.toast(`🎉 認證達標通過！已立即為對方入帳 +${claim.points} PT！`);
+          } else {
+            // 若認證在寫入同意票期間被申請人撤回／他人退回，立即清掉孤兒同意票防下次重送自動通過！
+            await window.PartyDB.remove(
+              "claim_approvals",
+              `id=eq.${encodeURIComponent(`${claimId}_${ctx.me.id}`)}`
+            ).catch(() => {});
+            this.toast("ℹ️ 該筆認證申請已被撤回或退回！");
           }
-          window.PartyFX.playTone("win");
-          this.toast(`🎉 認證達標通過！已立即為對方入帳 +${claim.points} PT！`);
         } else {
-          window.PartyFX.haptic("medium");
-          this.toast("✅ 已送出你的認證！（等待另一位見證夥伴確認）");
+          // 單鍵確認申請單是否於同意同時遭撤回，若是則清理孤兒同意票！
+          const stillExists = await window.PartyDB.select(
+            "claims",
+            `id=eq.${encodeURIComponent(claimId)}`,
+            { forceNetwork: true }
+          ).catch(() => null);
+          if (Array.isArray(stillExists) && stillExists.length === 0) {
+            await window.PartyDB.remove(
+              "claim_approvals",
+              `id=eq.${encodeURIComponent(`${claimId}_${ctx.me.id}`)}`
+            ).catch(() => {});
+            this.toast("ℹ️ 該筆認證申請已被撤回或退回！");
+          } else {
+            window.PartyFX.haptic("medium");
+            this.toast("✅ 已送出你的認證！（等待另一位見證夥伴確認）");
+          }
         }
 
         await this.refreshAll({ isFirst: false, background: false });

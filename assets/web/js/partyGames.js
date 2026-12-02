@@ -1,10 +1,9 @@
 /**
- * 《跨年英雄紀元》Party Game 自由賽桌大廳 ＆ 8 款互動小遊戲引擎 (partyGames.js)
+ * 《跨年英雄紀元》Party Game 自由賽桌大廳 ＆ 7 款互動小遊戲引擎 (partyGames.js)
  * 嚴格執行：
  *   - 桌長可選 1 / 2 / 3 分鐘開盤集結倒數
- *   - 同遊戲「參賽計分上限 3 次」（第 4 次起可繼續開房暢玩，0 門票 0 得分）
- *   - 同遊戲「場邊應援預測上限 3 次」（獨立計算！超過後同款遊戲鎖定應援預測）
- *   - 雙向不同預測才成立積分池，單向或無人命中全額退還應援分防洗分！
+ *   - 同遊戲「參賽計分上限 3 次」（第 4 次起免費陪玩 0 分，不扣分）
+ *   - 同遊戲「場邊免費應援預測上限 3 次」（獨立計算！命中 +10 PT、未中 0 分不扣分）
  */
 
 (function () {
@@ -15,12 +14,28 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function escJsAttr(str) {
+    return String(str ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
   }
 
   function avatarHtml(player, size = 34) {
-    const name = player ? player.name : "?";
+    const name = String(player && player.name ? player.name : "?");
     const ch = [...name][0] || "?";
+    if (player && player.id && window.PartyApp?.isPlayerBlocked?.(player.id)) {
+      return `<span class="avatar-emoji" title="已封鎖對象" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.56)}px;">🙈</span>`;
+    }
     const raw = player && player.avatar && !String(player.avatar).includes("dicebear.com")
       ? String(player.avatar).trim()
       : "";
@@ -28,7 +43,7 @@
       return `<span class="avatar-emoji" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.58)}px;">${esc(raw)}</span>`;
     }
     if (raw) {
-      return `<img src="${esc(raw)}" alt="${esc(name)}" class="avatar-img" style="width:${size}px;height:${size}px;" onerror="this.outerHTML='<span class=\\'avatar-fallback\\' style=\\'width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;\\'>${esc(ch)}</span>'">`;
+      return `<img src="${esc(raw)}" alt="${esc(name)}" class="avatar-img" style="width:${size}px;height:${size}px;" onerror="this.outerHTML='<span class=\\'avatar-fallback\\' style=\\'width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;\\'>${escJsAttr(esc(ch))}</span>'">`;
     }
     return `<span class="avatar-fallback" style="width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;">${esc(ch)}</span>`;
   }
@@ -39,8 +54,14 @@
     activeModalTestMode: false,
     forceModalTestOnly: false,
     activeRoomTableId: null,
+    knownMyActiveTableId: null,
+    finishedRoomShownAt: {},
     minimizedRoomIds: new Set(),
     dismissedFinishedIds: new Set(),
+    forfeitedTableIds: new Set(),
+    _spectatingTableIds: new Set(),
+    _spectatorDesired: {},
+    _specInFlight: {},
     lastAutoOpenedStatus: {},
     quickDrawTimers: {},
     localDrawState: {},
@@ -50,11 +71,192 @@
     editingSoulKey: "",
     localSwitchWinners: {},
 
+    isPartySceneOpen(ctx) {
+      const sc = ctx?.sceneInfo?.scene;
+      if (ctx?.globalCfg?.seasonStatus === "settled" || ctx?.globalCfg?.seasonStatus === "settling") {
+        return false;
+      }
+      return sc === "party" || sc === "happy_hour";
+    },
+
+    ensurePartySceneAllowed(ctx, opts = {}) {
+      const sc = ctx?.sceneInfo?.scene;
+      const g = ctx?.globalCfg || {};
+      if (g.seasonStatus === "settled" || g.seasonStatus === "settling" || sc === "viewer") {
+        if (opts.closeModalOnBlock) this.closeModal();
+        window.PartyApp.toast("🏆 賽季已進入終局頒獎模式，無法再進行賽桌操作！");
+        return false;
+      }
+      if (sc === "dining") {
+        if (opts.closeModalOnBlock) this.closeModal();
+        window.PartyApp.toast("☕ 目前為 Rest 休息時段，暫停賽桌活動喔！");
+        return false;
+      }
+      if (sc === "pre_event" || sc === "pre_checkin") {
+        if (opts.closeModalOnBlock) this.closeModal();
+        window.PartyApp.toast("⏳ 活動尚未正式開跑，敬請期待開賽揭曉！");
+        return false;
+      }
+      if (sc === "theme" || sc === "nye_gift") {
+        if (opts.closeModalOnBlock) this.closeModal();
+        window.PartyApp.toast("🎪 目前為全員主題／跨年舞台時段，請先參與大舞台活動喔！");
+        return false;
+      }
+      return true;
+    },
+
+    stopActiveRoomTimers(tableId = null) {
+      if (this._fiveSecInterval) {
+        clearInterval(this._fiveSecInterval);
+        this._fiveSecInterval = null;
+      }
+      if (tableId) {
+        this.clearLocalDraw(tableId);
+        delete this.blindStopwatchStart[tableId];
+      } else {
+        Object.keys(this.localDrawState || {}).forEach((tid) => this.clearLocalDraw(tid));
+        this.blindStopwatchStart = {};
+      }
+    },
+
+    detectPendingAutoSettle(table) {
+      if (!table || table.status === "finished" || table.status === "cancelled") return null;
+      const gs = table.game_state || {};
+      const parts = table.participants || [];
+      const activeParts = parts.filter((p) => !p.forfeited);
+      if (
+        table.status === "settling" &&
+        (table.reward_locked || (Array.isArray(table.winner_ids) && table.winner_ids.length > 0))
+      ) {
+        return {
+          winners: Array.isArray(table.winner_ids) && table.winner_ids.length ? table.winner_ids : ["__pvp_tie__"],
+          isLockedSettling: Boolean(table.reward_locked),
+        };
+      }
+      if (table.status !== "playing") return null;
+      // 深度防禦：若棄權退場剛好在 autoFinishTable 前斷網仍停留在 playing，也能直接補算不死鎖！
+      const hasForfeited = parts.some((p) => p.forfeited);
+      if (hasForfeited) {
+        const isCoop =
+          table.game_type === "ito_numbers" ||
+          (table.game_type === "soul_sync_2v2" && parts.length <= 2);
+        if (isCoop) return { winners: ["__coop_fail__"], isLockedSettling: false };
+        if (table.game_type === "soul_sync_2v2") {
+          const forfeitedTeams = new Set(parts.filter((p) => p.forfeited && p.team).map((p) => p.team));
+          const winTeamIds = parts
+            .filter((p) => !p.forfeited && p.team && !forfeitedTeams.has(p.team))
+            .map((p) => p.id);
+          return { winners: winTeamIds.length ? winTeamIds : ["__pvp_tie__"], isLockedSettling: false };
+        }
+        if (activeParts.length <= 1) {
+          return {
+            winners: activeParts.length === 1 ? [activeParts[0].id] : ["__pvp_tie__"],
+            isLockedSettling: false,
+          };
+        }
+      }
+      if (table.game_type === "quick_draw") {
+        const wins = gs.wins || {};
+        const champ = activeParts.find((p) => (wins[p.id] || 0) >= 2);
+        if (champ) return { winners: [champ.id], isLockedSettling: false };
+      } else if (table.game_type === "rps_king") {
+        const wins = gs.wins || {};
+        const champ = activeParts.find((p) => (wins[p.id] || 0) >= 3);
+        if (champ) return { winners: [champ.id], isLockedSettling: false };
+      } else if (table.game_type === "number_bomb" && gs.loserId) {
+        const survivors = (gs.aliveIds || []).filter((id) => id !== gs.loserId);
+        return { winners: survivors.length ? survivors : ["__pvp_tie__"], isLockedSettling: false };
+      } else if (table.game_type === "ito_numbers" && gs.revealed) {
+        const nums = (gs.proposedOrder || []).map((id) => (gs.secretNumbers || {})[id]);
+        let sortedOk = true;
+        for (let i = 1; i < nums.length; i++) {
+          if (nums[i] < nums[i - 1]) sortedOk = false;
+        }
+        return { winners: sortedOk ? parts.map((p) => p.id) : ["__coop_fail__"], isLockedSettling: false };
+      } else if (table.game_type === "five_seconds" && (gs.turn || 0) >= parts.length * 3 && parts.length > 0) {
+        let best = -1;
+        activeParts.forEach((p) => {
+          best = Math.max(best, (gs.scores || {})[p.id] || 0);
+        });
+        const top = best > 0 ? activeParts.filter((p) => ((gs.scores || {})[p.id] || 0) === best).map((p) => p.id) : [];
+        return {
+          winners: top.length >= 1 && top.length < activeParts.length ? top : ["__pvp_tie__"],
+          isLockedSettling: false,
+        };
+      } else if (table.game_type === "soul_sync_2v2" && (gs.completed || (gs.questions?.length > 0 && (gs.qIdx || 0) >= gs.questions.length))) {
+        const teamA = parts.filter((p) => p.team === "team_A");
+        const teamB = parts.filter((p) => p.team === "team_B");
+        const scA = Number(gs.scores?.team_A) || 0;
+        const scB = Number(gs.scores?.team_B) || 0;
+        if (parts.length === 2) {
+          return { winners: scA >= 5 ? teamA.map((p) => p.id) : ["__coop_fail__"], isLockedSettling: false };
+        }
+        if (scA === scB) return { winners: ["__pvp_tie__"], isLockedSettling: false };
+        return { winners: scA > scB ? teamA.map((p) => p.id) : teamB.map((p) => p.id), isLockedSettling: false };
+      }
+      return null;
+    },
+
+    async retryStuckSettlement(tableId, opts = {}) {
+      return window.PartyDB.withLock(`retry_settle_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (ctx.globalCfg?.seasonStatus === "settled" || ctx.globalCfg?.seasonStatus === "settling") {
+          window.PartyApp.toast("🏆 賽季已進入終局結算鎖定，無法再補算賽桌積分！");
+          return;
+        }
+        const freshRows = await window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+          forceNetwork: true,
+        }).catch(() => null);
+        const liveTbl = (freshRows && freshRows[0]) || (ctx.tables || []).find((t) => t.id === tableId);
+        if (!liveTbl || liveTbl.status === "finished" || liveTbl.status === "cancelled") {
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        let pending = this.detectPendingAutoSettle(liveTbl);
+        // 🛠️ 支援 GM 強制補算「電玩派對擂台提報贏家後對手斷線未確認」(status === "settling" && !reward_locked)
+        if (
+          !pending &&
+          opts.allowGmUnconfirmed &&
+          liveTbl.status === "settling" &&
+          !liveTbl.reward_locked &&
+          Array.isArray(liveTbl.proposed_winners) &&
+          liveTbl.proposed_winners.length > 0
+        ) {
+          pending = {
+            winners: liveTbl.proposed_winners,
+            isLockedSettling: false,
+            expectedProposedWinners: [...liveTbl.proposed_winners],
+          };
+        }
+        if (!pending) {
+          window.PartyApp.toast("ℹ️ 此賽桌目前尚無待結算的勝負結果，若需解散請改點「強制取消賽桌」。");
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        if (pending.isLockedSettling) {
+          const lockAge =
+            window.PartyDB.serverNowMs -
+            (Number(liveTbl.settling_at) ||
+              Date.parse(liveTbl.finished_at || liveTbl.updated_at || "") ||
+              0);
+          if (lockAge < 20000) {
+            window.PartyApp.toast(`⏳ 系統結算中，請稍候 ${Math.max(1, Math.ceil((20000 - lockAge) / 1000))} 秒若仍未完成再重試！`);
+            await window.PartyApp.refreshAll();
+            return;
+          }
+        }
+        await this.autoFinishTable(liveTbl, pending.winners, ctx, {
+          expectedProposedWinners: pending.expectedProposedWinners || null,
+        });
+      });
+    },
+
     getMyActiveTable(playerId, tables) {
       if (!playerId) return null;
       return (
         (tables || []).find(
           (t) =>
+            !this.forfeitedTableIds.has(t.id) &&
             (t.status === "open" || t.status === "playing" || t.status === "settling") &&
             (t.participants || []).some((p) => p.id === playerId && !p.forfeited)
         ) || null
@@ -99,28 +301,63 @@
       return [...specMap.values()];
     },
 
-    async syncSpectatorPresence(tableId, active) {
-      try {
-        const ctx = window.PartyApp.getContext();
-        if (!ctx?.me || !tableId) return;
-        const table = (ctx.tables || []).find((t) => t.id === tableId);
-        if (table && (table.participants || []).some((p) => p.id === ctx.me.id && !p.forfeited)) {
-          if (active) return;
+    syncSpectatorPresence(tableId, active) {
+      if (!tableId) return Promise.resolve();
+      this._spectatorDesired[tableId] = Boolean(active);
+      if (this._specInFlight[tableId]) return this._specInFlight[tableId];
+      const run = (async () => {
+        try {
+          while (true) {
+            const desired = Boolean(this._spectatorDesired[tableId]);
+            const ctx = window.PartyApp.getContext();
+            if (!ctx?.me) break;
+            const table = (ctx.tables || []).find((t) => t.id === tableId);
+            // 已完賽／已取消的賽桌已清理 theme_responses，絕不再補寫死觀戰列浪費空間！
+            if (!table || table.status === "finished" || table.status === "cancelled") {
+              this._spectatingTableIds.delete(tableId);
+              break;
+            }
+            // 包含已棄權之所有參賽者皆不視為觀戰者（與 getSpectatorsForTable 保持一致，避免白送 SSE 流量）
+            const isPart = Boolean((table.participants || []).some((p) => p.id === ctx.me.id));
+            const specRowId = `${tableId}_spec_${ctx.me.id}`;
+            const hadSpec =
+              this._spectatingTableIds.has(tableId) ||
+              (ctx.themeResponses || []).some((r) => r.id === specRowId && r.payload?.active);
+
+            if (desired) {
+              if (isPart || hadSpec) break;
+              await window.PartyDB.upsert("theme_responses", [
+                {
+                  id: specRowId,
+                  session_id: tableId,
+                  step_key: "room_spectator",
+                  player_id: ctx.me.id,
+                  payload: {
+                    active: true,
+                    name: ctx.me.name,
+                    at: window.PartyDB.serverNowMs,
+                  },
+                },
+              ]);
+              this._spectatingTableIds.add(tableId);
+            } else {
+              if (!hadSpec) break;
+              await window.PartyDB.remove(
+                "theme_responses",
+                `id=eq.${encodeURIComponent(specRowId)}`
+              );
+              this._spectatingTableIds.delete(tableId);
+            }
+            // 若寫入途中目標狀態又被切換（例如剛點觀戰立刻點離開），立即多跑一圈收斂至最新 desired 狀態！
+            if (Boolean(this._spectatorDesired[tableId]) === desired) break;
+          }
+        } catch (_) {
+        } finally {
+          delete this._specInFlight[tableId];
         }
-        await window.PartyDB.upsert("theme_responses", [
-          {
-            id: `${tableId}_spec_${ctx.me.id}`,
-            session_id: tableId,
-            step_key: "room_spectator",
-            player_id: ctx.me.id,
-            payload: {
-              active: Boolean(active),
-              name: ctx.me.name,
-              at: window.PartyDB.serverNowMs,
-            },
-          },
-        ]);
-      } catch (_) {}
+      })();
+      this._specInFlight[tableId] = run;
+      return run;
     },
 
     openRoomWindow(tableId) {
@@ -129,33 +366,67 @@
       if (prevId && prevId !== tableId) {
         this.syncSpectatorPresence(prevId, false);
       }
+      if (window.PartyApp && window.PartyApp.tab !== "stage") {
+        window.PartyApp.tab = "stage";
+      }
       this.activeRoomTableId = tableId;
       this.minimizedRoomIds.delete(tableId);
       this.dismissedFinishedIds.delete(tableId);
       window.PartyApp.render();
       const ctx = window.PartyApp.getContext();
       const tbl = (ctx.tables || []).find((t) => t.id === tableId);
-      if (tbl && tbl.status !== "finished" && tbl.status !== "cancelled") {
-        const amIn = (tbl.participants || []).some((p) => p.id === ctx.me?.id && !p.forfeited);
+      if (tbl && this.isPartySceneOpen(ctx) && tbl.status !== "finished" && tbl.status !== "cancelled") {
+        const amIn = (tbl.participants || []).some((p) => p.id === ctx.me?.id);
         if (!amIn) {
           this.syncSpectatorPresence(tableId, true).then(() => window.PartyApp.refreshAll());
         }
       }
     },
 
-    minimizeRoomWindow() {
+    blurOverlayFocus() {
+      const overlay = document.getElementById("game-room-overlay");
+      if (
+        overlay &&
+        document.activeElement &&
+        overlay.contains(document.activeElement) &&
+        typeof document.activeElement.blur === "function"
+      ) {
+        try {
+          document.activeElement.blur();
+        } catch (_) {}
+      }
+    },
+
+    isPhase2Settling(table) {
+      return Boolean(
+        table &&
+          table.status === "settling" &&
+          (table.reward_locked || (Array.isArray(table.winner_ids) && table.winner_ids.length > 0))
+      );
+    },
+
+    minimizeRoomWindow(force = false) {
       const prevId = this.activeRoomTableId;
       if (prevId) {
         const ctx = window.PartyApp.getContext();
         const tbl = (ctx.tables || []).find((t) => t.id === prevId);
         if (tbl && tbl.status === "finished") {
+          const shownAt = this.finishedRoomShownAt[prevId] || 0;
+          if (!force && shownAt && Date.now() - shownAt < 900) {
+            return;
+          }
           this.dismissedFinishedIds.add(prevId);
+          if (this.knownMyActiveTableId === prevId) this.knownMyActiveTableId = null;
         } else {
           this.minimizedRoomIds.add(prevId);
           this.syncSpectatorPresence(prevId, false).then(() => window.PartyApp.refreshAll());
         }
+        this.stopActiveRoomTimers(prevId);
         this.activeRoomTableId = null;
+      } else {
+        this.stopActiveRoomTimers();
       }
+      this.blurOverlayFocus();
       const overlay = document.getElementById("game-room-overlay");
       if (overlay) overlay.classList.add("hidden");
       window.PartyApp.render();
@@ -166,15 +437,61 @@
       const sheet = document.getElementById("game-room-sheet");
       if (!overlay || !sheet) return;
 
-      if (!ctx || !ctx.me || ctx.sceneInfo?.scene === "viewer") {
+      const sc = ctx?.sceneInfo?.scene;
+      if (
+        !ctx ||
+        !ctx.me ||
+        ctx.globalCfg?.seasonStatus === "settled" ||
+        ctx.globalCfg?.seasonStatus === "settling" ||
+        sc === "viewer" ||
+        sc === "dining" ||
+        sc === "pre_event" ||
+        sc === "pre_checkin" ||
+        sc === "theme" ||
+        sc === "nye_gift"
+      ) {
+        const prevRoomId = this.activeRoomTableId;
         this.activeRoomTableId = null;
+        if (prevRoomId) {
+          this.syncSpectatorPresence(prevRoomId, false);
+        }
+        this.stopActiveRoomTimers();
+        this.blurOverlayFocus();
         overlay.classList.add("hidden");
+        // 切入任意非賽桌時段或終局結算中/已結算時，若 #party-modal 正開著開桌或賽桌確認視窗則自動關閉，避免跨時段誤送！
+        const modal = document.getElementById("party-modal");
+        if (modal && !modal.classList.contains("hidden")) {
+          const bodyTxt = document.getElementById("party-modal-body")?.textContent || "";
+          if (
+            bodyTxt.includes("建立 Party Game 賽桌") ||
+            bodyTxt.includes("免費測試局") ||
+            bodyTxt.includes("暖身練習局") ||
+            bodyTxt.includes("開新賽桌") ||
+            bodyTxt.includes("翻牌開獎") ||
+            bodyTxt.includes("截止本把") ||
+            bodyTxt.includes("棄權認輸") ||
+            bodyTxt.includes("取消這張賽桌")
+          ) {
+            this.closeModal();
+          }
+        }
+        window.PartyApp?.syncKbdOpenState?.();
+        return;
+      }
+
+      // 若玩家已切到「個人主頁」或「控場」分頁，暫時收合對戰浮窗（不清除 active 追蹤，透過頂部快速回房條隨時 1 秒回房！）
+      if (window.PartyApp && window.PartyApp.tab !== "stage") {
+        this.stopActiveRoomTimers();
+        this.blurOverlayFocus();
+        overlay.classList.add("hidden");
+        window.PartyApp?.syncKbdOpenState?.();
         return;
       }
 
       const tables = ctx.tables || [];
       const myActive = this.getMyActiveTable(ctx.me.id, tables);
       if (myActive) {
+        this.knownMyActiveTableId = myActive.id;
         const prevSt = this.lastAutoOpenedStatus[myActive.id];
         // 若房間剛從集結進入正式開戰 (playing)，自動幫參賽者彈開獨立對戰視窗！
         if (prevSt && prevSt !== myActive.status && myActive.status === "playing") {
@@ -184,9 +501,28 @@
         if (!this.activeRoomTableId && !this.minimizedRoomIds.has(myActive.id)) {
           this.activeRoomTableId = myActive.id;
         }
+      } else if (
+        !this.activeRoomTableId &&
+        this.knownMyActiveTableId &&
+        !this.minimizedRoomIds.has(this.knownMyActiveTableId) &&
+        !this.dismissedFinishedIds.has(this.knownMyActiveTableId) &&
+        !this.forfeitedTableIds.has(this.knownMyActiveTableId)
+      ) {
+        // b: 若剛在線的房間於同步瞬間完賽，維持開啟賽果頁不閃退回大廳！
+        const justFinished = tables.find(
+          (t) =>
+            t.id === this.knownMyActiveTableId &&
+            t.status === "finished" &&
+            (t.participants || []).some((p) => p.id === ctx.me.id && !p.forfeited)
+        );
+        if (justFinished) {
+          this.activeRoomTableId = justFinished.id;
+        } else {
+          this.knownMyActiveTableId = null;
+        }
       }
 
-      // r & q1: 賽局剛結束 (finished) 時「停留在房內顯示完整結果看板」，不強制閃退關閉！只有被取消 (cancelled) 或使用者主動關閉才收起！
+      // r & b: 賽局剛結束 (finished) 時「停留在房內顯示完整結果看板」，不強制閃退關閉！只有被取消 (cancelled) 或使用者主動關閉才收起！
       const targetTable = this.activeRoomTableId
         ? tables.find(
             (t) =>
@@ -200,15 +536,44 @@
 
       if (!targetTable) {
         this.activeRoomTableId = null;
+        this.blurOverlayFocus();
         overlay.classList.add("hidden");
+        window.PartyApp?.syncKbdOpenState?.();
         return;
+      }
+      if (targetTable.status === "finished" && !this.finishedRoomShownAt[targetTable.id]) {
+        this.finishedRoomShownAt[targetTable.id] = Date.now();
       }
 
       // 保存對戰視窗內的捲軸、展開折疊框與輸入草稿（如終極密碼數字框）
+      const activeEl = document.activeElement;
+      const activeId = activeEl?.id || "";
+      // 若玩家正在《數字順風耳》打字輸入提示詞且賽桌尚未結束，暫緩重建對戰室 DOM 避免隊友送出或排序時把 iOS 鍵盤收掉！
+      if (
+        activeEl &&
+        sheet.contains(activeEl) &&
+        activeId.startsWith("ito-clue-inp-") &&
+        targetTable.status === "playing" &&
+        !(targetTable.game_state && targetTable.game_state.revealed)
+      ) {
+        if (!activeEl._itoDeferHooked) {
+          activeEl._itoDeferHooked = true;
+          activeEl.addEventListener(
+            "blur",
+            () => {
+              activeEl._itoDeferHooked = false;
+              setTimeout(() => {
+                if (window.PartyApp?.render) window.PartyApp.render();
+              }, 120);
+            },
+            { once: true }
+          );
+        }
+        return;
+      }
       const prevBody = sheet.querySelector(".game-room-body");
       const prevScroll = prevBody ? prevBody.scrollTop : 0;
       const savedDrafts = {};
-      const activeId = document.activeElement?.id || "";
       sheet.querySelectorAll("input[id], textarea[id], select[id]").forEach((el) => {
         if (el.type === "file" || el.type === "checkbox" || el.type === "radio") return;
         if (el.dataset.dirty === "1" || el === document.activeElement) {
@@ -240,17 +605,17 @@
                 targetTable.status === "finished"
                   ? "🏁 賽局已完賽結算（檢視結果後可關閉返回大廳）"
                   : amIn
-                  ? "⚔️ 專屬對戰室（完賽停駐顯示結果）"
+                  ? "⚔️ 專屬對戰室（可隨時切分頁或暫離回大廳）"
                   : "👀 場邊觀戰／應援預測模式（同步觀看公開賽況）"
               }
             </div>
           </div>
-          <button type="button" class="btn ${targetTable.status === "finished" ? "btn-gold" : "btn-secondary"} btn-xs" onclick="PartyGamesUI.minimizeRoomWindow()">
-            ${targetTable.status === "finished" ? "✕ 關閉結果" : amIn ? "🔽 縮小" : "✕ 離開觀戰"}
+          <button type="button" class="btn ${targetTable.status === "finished" ? "btn-gold" : "btn-secondary"} btn-sm" style="flex-shrink:0;" onclick="PartyGamesUI.minimizeRoomWindow()">
+            ${targetTable.status === "finished" ? "✕ 關閉結果" : amIn ? "← 回大廳" : "✕ 離開觀戰"}
           </button>
         </div>
         <div class="game-room-body">
-          ${this.renderTableCard(targetTable, ctx, playerMap)}
+          ${this.renderTableCard(targetTable, ctx, playerMap, { inRoomOverlay: true })}
         </div>
       `;
       if (this._lastOverlayHtml === nextSheetHtml) return;
@@ -271,6 +636,7 @@
           if (id === activeId) el.focus();
         }
       });
+      window.PartyApp?.syncKbdOpenState?.();
     },
 
     renderGameRuleBlock(gameMeta, collapsible = false, defaultOpen = false, globalCfg = null) {
@@ -311,7 +677,9 @@
       const unlimitedWarmup = Boolean(opts.unlimitedWarmup || sceneInfo.scene === "pre_event");
       const isHappy = !forceTestOnly && sceneInfo.scene === "happy_hour";
       const g = { ...CFG.DEFAULTS, ...(globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
+      const dayKey = window.PartyApp.getEffectiveDayKey
+        ? window.PartyApp.getEffectiveDayKey(ctx)
+        : g.activeDayKey || "2026-12-31";
       const playerMap = {};
       (players || []).forEach((p) => (playerMap[p.id] = p));
 
@@ -344,123 +712,110 @@
         );
 
       const myActiveTbl = this.getMyActiveTable(me.id, tables);
+      const hasTables = activeTables.length > 0;
 
+      const hhPctBanner = Math.round((Number(g.happyHourBonusRate ?? 0.5) || 0.5) * 100);
       return `
-        ${
-          myActiveTbl
-            ? `<div class="active-room-return-bar" onclick="PartyGamesUI.openRoomWindow('${myActiveTbl.id}')">
-                 <div style="min-width:0;flex:1;">
-                   <div style="font-weight:900;color:#fef08a;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎮 對戰進行中：【${esc(myActiveTbl.title)}】</div>
-                   <div class="muted-xs">點此返回專屬對戰室</div>
-                 </div>
-                 <span class="btn btn-gold btn-xs" style="flex-shrink:0;">回房間 ▸</span>
-               </div>`
-            : ""
-        }
-
         <div class="party-banner ${isHappy ? "happy-hour" : ""}" ${forceTestOnly ? 'style="border-color:rgba(56,189,248,0.55);"' : ""}>
           <div class="party-banner-top">
             <span class="scene-pill ${forceTestOnly ? "pill-cyan" : isHappy ? "pill-fire" : "pill-gold"}">
               ${
-                unlimitedWarmup
-                  ? "🎮 派對暖身練習大廳（0分暢玩・支援 AI 陪練）"
-                  : forceTestOnly
+                forceTestOnly
                   ? "🧪 新手練習場（每款免費試玩 1 次）"
                   : isHappy
-                  ? "🔥 Happy Hour 限時加成（勝利 +50%）"
+                  ? `🔥 Happy Hour 限時加成（勝利 +${hhPctBanner}%）`
                   : "🎲 Party Game 自由賽桌"
               }
             </span>
             ${
-              myActiveTbl
-                ? `<button class="btn btn-gold btn-sm" onclick="PartyGamesUI.openRoomWindow('${myActiveTbl.id}')">🎮 回到房間</button>`
-                : `<button class="btn ${forceTestOnly ? "btn-primary" : "btn-gold"} btn-sm" onclick="PartyGamesUI.openCreateModal(${forceTestOnly})">
-                     ${unlimitedWarmup ? "🎮 開暖身練習局" : forceTestOnly ? "🧪 開測試局" : "➕ 開新賽桌"}
+              !myActiveTbl && hasTables
+                ? `<button class="btn ${forceTestOnly ? "btn-primary" : "btn-gold"} btn-sm" onclick="PartyGamesUI.openCreateModal(${forceTestOnly})">
+                     ${forceTestOnly ? "🧪 開測試局" : "➕ 開新賽桌"}
                    </button>`
+                : ""
             }
           </div>
           ${
-            unlimitedWarmup
-              ? `<p class="muted-xs" style="margin-top:7px;">
-                   💡 開跑前開放 7 款小遊戲免費暖身（0 分，可連線或補 🤖 AI 陪練）。
-                 </p>`
-              : forceTestOnly
+            forceTestOnly
               ? `<p class="muted-xs" style="margin-top:7px;">
                    💡 每款享 1 次免費測試（可揪人或補 🤖 AI 陪練）。
                  </p>`
-              : `<details class="rule-guide-box" style="margin-top:9px;margin-bottom:0;">
+              : `<details class="rule-guide-box" data-detail-key="stage-rule-quick" style="margin-top:9px;margin-bottom:0;">
                   <summary>📜 賽桌計分 ＆ 應援速覽（每日 08:00 重置）</summary>
                   <div class="rule-block-inner">
-                    <div>• <b>⚔️ 參賽（每日 ${g.maxScoringPlaysPerGamePerDay} 次／款）</b>：免費不扣分，未勝亦得 <b>+${g.partyPartPts ?? 5} PT</b>；滿額後可免費「🤝 陪玩（0 分）」。</div>
-                    <div style="margin-top:4px;">• <b>📣 場邊預測（每日 ${g.maxCheersPerGamePerDay} 次／款）</b>：開賽前免費選贏家，命中 <b>+${g.partyCheerPts || 10} PT</b>。</div>
-                    <div style="margin-top:4px;">• <b>🔥 Happy Hour</b>：勝利積分 <b>+${Math.round((Number(g.happyHourBonusRate) || 0.5) * 100)}%</b> ｜ <b>🚀 破冰先鋒</b>：每日首桌完賽桌長 <b>+25 PT</b>。</div>
+                    <div>• <b>⚔️ 參賽（每日 ${g.maxScoringPlaysPerGamePerDay} 次／款）</b>：免費不扣分，未勝亦得 <b>+${Number(g.partyPartPts ?? 5)} PT</b>；滿額後可免費「🤝 陪玩（0 分）」。</div>
+                    <div style="margin-top:4px;">• <b>📣 場邊預測（每日 ${g.maxCheersPerGamePerDay} 次／款）</b>：開賽前免費選贏家，命中 <b>+${Number(g.partyCheerPts ?? 10)} PT</b>。</div>
+                    <div style="margin-top:4px;">• <b>🔥 Happy Hour</b>：勝利積分 <b>+${hhPctBanner}%</b> ｜ <b>🚀 破冰先鋒</b>：每日首桌完賽桌長 <b>+25 PT</b>。</div>
                   </div>
                 </details>`
           }
         </div>
 
         ${
-          activeTables.length === 0
+          !hasTables
             ? `<div class="empty-card">
                 <div style="font-size:34px;margin-bottom:6px;">${forceTestOnly ? "🎮" : "🎯"}</div>
                 <div style="font-weight:700;font-size:16px;">${forceTestOnly ? "目前沒有進行中的練習桌" : "目前沒有進行中的賽桌"}</div>
                 <div class="muted-sm" style="margin:6px 0 14px;">
                   ${
-                    unlimitedWarmup
-                      ? "任選一款小遊戲立即開局（支援單人配 AI 陪練）"
-                      : forceTestOnly
+                    forceTestOnly
                       ? "任選一款遊戲開啟免費測試局（支援 AI 陪練）"
                       : "開桌揪人對決，或在場邊免費預測賺積分！"
                   }
                 </div>
                 <button class="btn ${forceTestOnly ? "btn-primary" : "btn-gold"}" onclick="PartyGamesUI.openCreateModal(${forceTestOnly})">
-                  ${unlimitedWarmup ? "🎮 開啟暖身練習局" : forceTestOnly ? "🧪 開啟免費測試局" : "➕ 建立新賽桌"}
+                  ${forceTestOnly ? "🧪 開免費測試局" : "➕ 開新賽桌"}
                 </button>
               </div>`
             : activeTables.map((t) => this.renderLobbyDoorCard(t, ctx, playerMap, myActiveTbl)).join("")
         }
 
-        <div class="section-card" style="margin-top:16px;">
-          <div class="section-title">📊 ${forceTestOnly ? "7 款小遊戲規則一覽" : `今日遊戲額度 ＆ 規則（${esc(dayKey)}）`}</div>
-          <div class="quota-grid">
-            ${CFG.PARTY_GAMES.map((gm) => {
-              const u = window.PartyEngine.getDailyGameUsage(me.id, gm.id, dayKey, tables, cheers);
-              const testUsed = window.PartyEngine.getTestHostUsage(me.id, gm.id, tables, me);
-              const playFull = u.playCount >= g.maxScoringPlaysPerGamePerDay;
-              const cheerFull = u.cheerCount >= g.maxCheersPerGamePerDay;
-              return `
-                <details class="quota-details-card">
-                  <summary class="quota-item" style="border-bottom:none;cursor:pointer;list-style:none;">
-                    <div class="quota-name">${gm.icon} <b>${esc(gm.name)}</b> <span class="muted-xs">▾</span></div>
-                    <div class="quota-badges">
-                      ${
-                        unlimitedWarmup
-                          ? `<span class="q-tag q-ok">🎮 免費暢玩</span>`
-                          : testUsed < 1
-                          ? `<span class="q-tag q-ok">🧪 測試 0/1</span>`
-                          : ""
-                      }
-                      ${
-                        !forceTestOnly
-                          ? `<span class="q-tag ${playFull ? "q-muted" : "q-ok"}">參賽 ${u.playCount}/${g.maxScoringPlaysPerGamePerDay}</span>
-                             <span class="q-tag ${cheerFull ? "q-lock" : "q-cheer"}">應援 ${u.cheerCount}/${g.maxCheersPerGamePerDay}</span>`
-                          : !unlimitedWarmup && testUsed >= 1
-                          ? `<span class="q-tag q-muted">✅ 已完成試玩</span>`
-                          : ""
-                      }
-                    </div>
-                  </summary>
-                  ${this.renderGameRuleBlock(gm, false)}
-                </details>
-              `;
-            }).join("")}
-          </div>
+        <div class="section-card" style="margin-top:14px;">
+          <details class="my-history-details" data-detail-key="stage-quota-wall">
+            <summary>
+              <span style="font-weight:800;font-size:15px;color:#fff;">📊 ${forceTestOnly ? "7 款小遊戲規則一覽" : `今日遊戲額度 ＆ 規則（<span style="white-space:nowrap;">${esc(dayKey)}</span>）`}</span>
+              <span class="sched-toggle-pill">
+                <span class="hist-closed-txt">展開 ▾</span>
+                <span class="hist-open-txt">收合 ▴</span>
+              </span>
+            </summary>
+            <div class="quota-grid" style="margin-top:10px;">
+              ${CFG.PARTY_GAMES.map((gm) => {
+                const u = window.PartyEngine.getDailyGameUsage(me.id, gm.id, dayKey, tables, cheers);
+                const testUsed = window.PartyEngine.getTestHostUsage(me.id, gm.id, tables, me);
+                const playFull = u.playCount >= g.maxScoringPlaysPerGamePerDay;
+                const cheerFull = u.cheerCount >= g.maxCheersPerGamePerDay;
+                return `
+                  <details class="quota-details-card" data-detail-key="stage-quota-${gm.id}">
+                    <summary class="quota-item quota-item-2row" style="border-bottom:none;cursor:pointer;list-style:none;">
+                      <div class="quota-head-row">
+                        <span class="quota-name">${gm.icon} <b>${esc(gm.name)}</b></span>
+                        <span class="rule-hint-pill">規則 ▾</span>
+                      </div>
+                      <div class="quota-badges">
+                        ${testUsed < 1 ? `<span class="q-tag q-ok">🧪 測試 0/1</span>` : ""}
+                        ${
+                          !forceTestOnly
+                            ? `<span class="q-tag ${playFull ? "q-muted" : "q-ok"}">參賽 ${u.playCount}/${g.maxScoringPlaysPerGamePerDay}</span>
+                               <span class="q-tag ${cheerFull ? "q-lock" : "q-cheer"}">應援 ${u.cheerCount}/${g.maxCheersPerGamePerDay}</span>`
+                            : testUsed >= 1
+                            ? `<span class="q-tag q-muted">✅ 已完成試玩</span>`
+                            : ""
+                        }
+                      </div>
+                    </summary>
+                    ${this.renderGameRuleBlock(gm, false)}
+                  </details>
+                `;
+              }).join("")}
+            </div>
+          </details>
         </div>
 
         ${
           myFinished.length > 0
             ? `<div class="section-card" style="margin-top:14px;">
-                <details class="my-history-details">
+                <details class="my-history-details" data-detail-key="stage-my-finished">
                   <summary>
                     <span style="font-weight:800;font-size:15px;color:#fff;">🏁 我的今日完賽紀錄（${myFinished.length} 場）</span>
                     <span class="sched-toggle-pill">
@@ -592,7 +947,7 @@
                   : ""
               }
             </div>
-            <span class="status-badge st-${table.status} ${table.status === "open" ? "live-countdown" : ""}" ${table.status === "open" ? `data-until="${esc(table.opens_until)}"` : ""}>
+            <span class="status-badge st-${table.status} ${table.status === "open" ? "live-countdown" : ""}" ${table.status === "open" ? `data-until="${esc(table.opens_until)}" data-prefix="${table.is_test_run ? "⏳ 練習集結" : "⏳ 集結"}"` : ""}>
               ${
                 table.status === "open"
                   ? `⏳ 集結 ${mm}:${ss}`
@@ -637,13 +992,13 @@
                         ? `<button class="btn btn-secondary btn-xs" style="flex:1;" disabled>🔒 你正在另一房參賽中</button>`
                         : table.is_test_run && !table.is_warmup && myTestUsed >= 1
                         ? `<button class="btn btn-secondary btn-xs" style="flex:1;" disabled>✅ 此款測試機會已用</button>`
-                        : canJoinMore && !myCheer
+                        : canJoinMore
                         ? `<button class="btn btn-primary btn-sm" style="flex:1.2;" onclick="PartyGamesUI.joinTable('${table.id}')">
                              🙋 ${
-                               table.is_test_run
-                                 ? table.is_warmup || isWarmupScene
-                                   ? "加入暖身練習(0分)"
-                                   : "加入測試(扣試玩1次)"
+                               myCheer
+                                 ? "改為參賽(消預測)"
+                                 : table.is_test_run
+                                 ? "加入測試(扣試玩1次)"
                                  : nextIsScoring
                                  ? "加入計分賽(免費)"
                                  : "🤝 陪玩參賽(0分)"
@@ -664,9 +1019,10 @@
       `;
     },
 
-    renderTableCard(table, ctx, playerMap) {
+    renderTableCard(table, ctx, playerMap, opts = {}) {
       const { me, tables, cheers, globalCfg } = ctx;
       const g = { ...CFG.DEFAULTS, ...(globalCfg || {}) };
+      const inRoomOverlay = Boolean(opts.inRoomOverlay);
       const gameMeta = CFG.PARTY_GAMES.find((x) => x.id === table.game_type) || CFG.PARTY_GAMES[0];
       const parts = table.participants || [];
       const amIn = parts.some((p) => p.id === me.id && !p.forfeited);
@@ -693,17 +1049,25 @@
       return `
         <div class="table-card ${table.is_happy_hour ? "hh-border" : ""}">
           <div class="table-header">
-            <div>
-              <span class="game-chip">${gameMeta.icon} ${esc(table.title)}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               ${
-                table.is_test_run
-                  ? `<span class="scene-pill pill-cyan" style="margin-left:4px;font-size:11px;">🧪 練習局 (0分)</span>`
-                  : table.is_happy_hour
-                  ? `<span class="hh-tag">🔥 加成+50%</span>`
-                  : ""
+                inRoomOverlay
+                  ? table.is_test_run
+                    ? `<span class="scene-pill pill-cyan">🧪 練習局 (0分)</span>`
+                    : table.is_happy_hour
+                    ? `<span class="hh-tag">🔥 加成+${Math.round((Number(g.happyHourBonusRate) || 0.5) * 100)}%</span>`
+                    : `<span class="muted-xs" style="font-weight:700;color:#cbd5e1;">🏆 計分賽桌</span>`
+                  : `<span class="game-chip">${gameMeta.icon} ${esc(table.title)}</span>
+                     ${
+                       table.is_test_run
+                         ? `<span class="scene-pill pill-cyan" style="margin-left:4px;">🧪 練習局 (0分)</span>`
+                         : table.is_happy_hour
+                         ? `<span class="hh-tag">🔥 加成+${Math.round((Number(g.happyHourBonusRate) || 0.5) * 100)}%</span>`
+                         : ""
+                     }`
               }
             </div>
-            <span class="status-badge st-${table.status} ${table.status === "open" ? "live-countdown" : ""}" ${table.status === "open" ? `data-until="${esc(table.opens_until)}"` : ""}>
+            <span class="status-badge st-${table.status} ${table.status === "open" ? "live-countdown" : ""}" ${table.status === "open" ? `data-until="${esc(table.opens_until)}" data-prefix="${table.is_test_run ? "⏳ 練習集結" : "⏳ 集結"}"` : ""}>
               ${
                 table.status === "open"
                   ? table.is_test_run
@@ -718,12 +1082,8 @@
             </span>
           </div>
 
-          <!-- 遊戲玩法與計分規則說明（集結階段預設展開，開打後可一鍵收合查看） -->
-          ${
-            table.status === "open"
-              ? this.renderGameRuleBlock(gameMeta, false)
-              : this.renderGameRuleBlock(gameMeta, true, false)
-          }
+          <!-- 遊戲玩法與計分規則說明（預設收合讓參賽名單、加入/開賽與應援預測直接站上第一屏！） -->
+          ${this.renderGameRuleBlock(gameMeta, true, false)}
 
           <!-- 參賽選手列 -->
           <div class="participants-box">
@@ -738,7 +1098,8 @@
                   const canSwapTeam =
                     table.status === "open" &&
                     p.id === me.id &&
-                    table.game_type === "soul_sync_2v2";
+                    table.game_type === "soul_sync_2v2" &&
+                    parts.length >= 3;
                   return `<div class="part-chip ${p.forfeited ? "fun-only" : p.isScoring ? "scoring" : "fun-only"}" ${p.forfeited ? 'style="opacity:0.5;text-decoration:line-through;"' : ""}>
                     ${avatarHtml(pl, 24)}
                     <span>${esc(pl.name)}</span>
@@ -754,13 +1115,12 @@
             </div>
           </div>
 
-          <!-- 👀 場邊觀戰 ＆ 應援預測名單（房內全員同步可見！） -->
-          <div class="spectators-box" style="margin-top:8px;">
-            <div class="sub-label" style="margin-bottom:4px;">👀 場邊觀戰 ＆ 應援名單（${spectators.length} 人）：</div>
-            ${
-              spectators.length === 0
-                ? `<div class="muted-xs">目前尚無場邊觀戰者</div>`
-                : `<div class="part-chips">
+          <!-- 👀 場邊觀戰 ＆ 應援名單（無人觀戰時縮成精簡一行，不浪費第一屏空間！） -->
+          ${
+            spectators.length > 0
+              ? `<div class="spectators-box" style="margin-top:8px;">
+                   <div class="sub-label" style="margin-bottom:4px;">👀 場邊觀戰 ＆ 應援名單（${spectators.length} 人）：</div>
+                   <div class="part-chips">
                      ${spectators
                        .map(
                          (s) => `<div class="part-chip spec-chip">
@@ -772,9 +1132,12 @@
                          </div>`
                        )
                        .join("")}
-                   </div>`
-            }
-          </div>
+                   </div>
+                 </div>`
+              : table.status !== "finished"
+              ? `<div class="muted-xs" style="margin-top:6px;">👀 場邊觀戰：0 人</div>`
+              : ""
+          }
 
           ${
             table.status === "open"
@@ -824,18 +1187,18 @@
       return `
         <div class="open-actions">
           ${
-            !amIn && canJoinMore && !myCheer
-              ? table.is_test_run && !isWarmup && myTestUsed >= 1
+            !amIn && canJoinMore
+              ? table.is_test_run && myTestUsed >= 1
                 ? `<div class="locked-cheer-msg" style="text-align:center;">✅ 此遊戲免費測試機會已用</div>`
                 : `<button class="btn btn-primary" onclick="PartyGamesUI.joinTable('${table.id}')">
-                    🙋 加入${
-                      table.is_test_run
-                        ? isWarmup
-                          ? "暖身局（0分）"
-                          : "測試局（扣試玩1次）"
+                    🙋 ${
+                      myCheer
+                        ? "改為加入參賽（將自動取消預測）"
+                        : table.is_test_run
+                        ? "加入測試局（扣試玩1次）"
                         : nextIsScoring
-                        ? `計分賽（今日 ${usage.playCount + 1}/${g.maxScoringPlaysPerGamePerDay}）`
-                        : `陪玩（0分）`
+                        ? `加入計分賽（今日 ${usage.playCount + 1}/${g.maxScoringPlaysPerGamePerDay}）`
+                        : "加入陪玩（0分）"
                     }
                   </button>`
               : amIn && !isHost
@@ -867,7 +1230,7 @@
                     </button>
                     ${
                       !table.is_test_run && canJoinMore
-                        ? `<button class="btn btn-primary btn-sm" ${nudgeCoolSec > 0 ? "disabled" : ""} onclick="PartyGamesUI.nudgeTablePlayers('${table.id}')">
+                        ? `<button class="btn btn-primary btn-sm ${nudgeCoolSec > 0 ? "live-nudge-cd" : ""}" data-nudge-until="${lastNudgeAt + 20000}" ${nudgeCoolSec > 0 ? "disabled" : ""} onclick="PartyGamesUI.nudgeTablePlayers('${table.id}')">
                              📢 ${
                                nudgeCoolSec > 0
                                  ? `已廣播 (${nudgeCoolSec}s)`
@@ -885,10 +1248,10 @@
                            </button>`
                         : ""
                     }
-                    <button class="btn btn-danger btn-sm" onclick="PartyGamesUI.cancelTable('${table.id}')">取消賽桌</button>
+                    <button class="btn btn-danger btn-sm" onclick="PartyGamesUI.confirmCancelTable('${table.id}')">取消賽桌</button>
                   </div>`;
                 })()
-              : remainSec === 0 && canStartNow
+              : amIn && remainSec === 0 && canStartNow
               ? `<button class="btn btn-gold" onclick="PartyGamesUI.startTable('${table.id}')">⏰ 集結時間到！點此開戰</button>`
               : ""
           }
@@ -910,13 +1273,18 @@
                      ? `<div class="muted-xs">你是參賽選手（場邊夥伴可免費預測）</div>`
                      : myCheer
                      ? `<div class="my-cheer-tag cheer-regret-row" style="margin-bottom:6px;">
-                          <span>✅ 已選：<b>${esc(myCheer.pick_label)}</b>（今日 ${usage.cheerCount}/${g.maxCheersPerGamePerDay}）</span>
+                          <span>✅ 已選：<b>${esc(myCheer.pick_label)}</b>（今日 ${usage.cheerCount}/${g.maxCheersPerGamePerDay}）${
+                            window.PartyEngine.isValidCheerPickForTable &&
+                            !window.PartyEngine.isValidCheerPickForTable(myCheer.pick_key, table)
+                              ? `<br><span style="color:#fda4af;">⚠️ 陣容變動，開賽將自動取消退還額度（建議改選）</span>`
+                              : ""
+                          }</span>
                           <button type="button" class="btn btn-ghost btn-xs" style="border-color:rgba(251,191,36,0.65);color:#fde047;flex-shrink:0;" onclick="PartyGamesUI.cancelMyCheer('${table.id}')">↺ 取消</button>
                         </div>
                         <div class="cheer-btn-grid">
                           ${cheerTargets
                             .map(
-                              (ct) => `<button class="btn ${myCheer.pick_key === ct.key ? "btn-gold" : "btn-cheer"}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" onclick="PartyGamesUI.placeCheer('${table.id}', '${esc(ct.key)}', '${esc(ct.label)}')">
+                              (ct) => `<button class="btn ${myCheer.pick_key === ct.key ? "btn-gold" : "btn-cheer"}" style="white-space:normal;line-height:1.25;word-break:break-word;" onclick="PartyGamesUI.placeCheer('${escJsAttr(table.id)}', '${escJsAttr(ct.key)}', '${escJsAttr(ct.label)}')">
                                 ${myCheer.pick_key === ct.key ? "☑️ " : ""}${esc(ct.label)}
                               </button>`
                             )
@@ -924,12 +1292,12 @@
                         </div>`
                      : cheerLeft <= 0
                      ? `<div class="locked-cheer-msg">🔒 今日此遊戲預測已滿 ${g.maxCheersPerGamePerDay} 次</div>`
-                     : cheerTargets.length < 2
+                     : parts.length < 2 || cheerTargets.length < 2
                      ? `<div class="muted-xs">滿 2 人入座即開放預測…</div>`
                      : `<div class="cheer-btn-grid">
                          ${cheerTargets
                            .map(
-                             (ct) => `<button class="btn btn-cheer" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" onclick="PartyGamesUI.placeCheer('${table.id}', '${esc(ct.key)}', '${esc(ct.label)}')">
+                             (ct) => `<button class="btn btn-cheer" style="white-space:normal;line-height:1.25;word-break:break-word;" onclick="PartyGamesUI.placeCheer('${escJsAttr(table.id)}', '${escJsAttr(ct.key)}', '${escJsAttr(ct.label)}')">
                                ${esc(ct.label)} <small>(+${table.cheer_pts || 10})</small>
                              </button>`
                            )
@@ -955,14 +1323,26 @@
       } else if (table.game_type === "soul_sync_2v2") {
         innerHtml = this.renderSoulSync(table, gs, me, amIn, playerMap, ctx);
       } else if (table.game_type === "ito_numbers") {
-        innerHtml = this.renderIto(table, gs, me, amIn, isHost, playerMap);
+        innerHtml = this.renderIto(table, gs, me, amIn, isHost, playerMap, ctx);
       } else if (table.game_type === "five_seconds") {
         innerHtml = this.renderFiveSeconds(table, gs, me, amIn, playerMap);
       }
 
+      // 結算中斷／終局未寫完自癒恢復列（防斷網卡死房間！）
+      const pendingSettle = this.detectPendingAutoSettle(table);
+      const retrySettleHtml = pendingSettle
+        ? `<div class="settle-confirm-box" style="margin-top:8px;border-color:rgba(251,191,36,0.65);">
+             <div style="font-weight:800;color:#fde047;">⏳ 本局已分出勝負，正在完成積分入帳…</div>
+             <div class="muted-xs" style="margin:4px 0 8px;">若對方網路中斷導致畫面停住，點擊下方按鈕即可立即安全補完結算！</div>
+             <button type="button" class="btn btn-gold btn-sm" style="width:100%;" onclick="PartyGamesUI.retryStuckSettlement('${table.id}')">
+               🔄 重新完成結算入帳
+             </button>
+           </div>`
+        : "";
+
       // 通用結果申報與對手互認面板（Switch 與所有實體/備援結算共用）
       const settleHtml = this.renderMutualSettlementBox(table, gameMeta, me, amIn, playerMap);
-      const forfeitBarHtml = amIn
+      const forfeitBarHtml = amIn && !this.isPhase2Settling(table)
         ? `<div class="forfeit-bar">
              <span class="muted-xs">對方遲遲不出牌或想提前離場？</span>
              <button type="button" class="btn btn-danger btn-xs" onclick="PartyGamesUI.confirmForfeitTable('${table.id}')">🏳️ 棄權認輸</button>
@@ -973,6 +1353,7 @@
         <div class="playing-stage">
           ${myCheer ? `<div class="my-cheer-tag" style="margin-bottom:8px;">📣 你的免費應援預測：<b>${esc(myCheer.pick_label)}</b>（命中獎勵 +${table.cheer_pts || 10} PT）</div>` : ""}
           ${innerHtml}
+          ${retrySettleHtml}
           ${settleHtml}
           ${forfeitBarHtml}
         </div>
@@ -1031,18 +1412,24 @@
       if (table.game_type === "ito_numbers") {
         const ord = gs.proposedOrder || parts.map((p) => p.id);
         const sec = gs.secretNumbers || {};
+        const clues = gs.clues || {};
         const theme = gs.theme || {};
         processHtml = `
           ${theme.title ? `<div class="muted-xs" style="margin-bottom:6px;">🎯 主題：<b>${esc(theme.title)}</b>（${esc(theme.low || "")} ～ ${esc(theme.high || "")}）</div>` : ""}
-          <div class="sub-label">🃏 全員翻牌順序揭曉：</div>
+          <div class="sub-label">🃏 全員翻牌順序揭曉（由小 1 ➔ 大 100）：</div>
           <div style="display:flex;flex-direction:column;gap:5px;">
             ${ord
               .map((pid, i) => {
                 const prevNum = i > 0 ? sec[ord[i - 1]] : -999;
                 const curNum = sec[pid];
                 const ok = curNum === undefined || curNum >= prevNum;
+                const posLbl = i === 0 ? "最小 #1" : i === ord.length - 1 ? `最大 #${i + 1}` : `第 ${i + 1}`;
+                const clueTxt = clues[pid] ? `<div class="muted-xs" style="margin-top:2px;color:#bae6fd;">💬 ${esc(clues[pid])}</div>` : "";
                 return `<div class="qd-multi-row" style="${ok ? "" : "border-color:rgba(251,113,133,0.65);background:rgba(225,29,72,0.14);"}">
-                  <span>第 ${i + 1} 小：<b>${esc(pMap[pid]?.name || pid)}</b></span>
+                  <div style="min-width:0;flex:1;">
+                    <span><b>${posLbl}</b>：<b>${esc(pMap[pid]?.name || pid)}</b></span>
+                    ${clueTxt}
+                  </div>
                   <b class="${ok ? "gold-text" : ""}" style="${ok ? "" : "color:#fda4af;"}">🎯 ${curNum ?? "?"} ${ok ? "✅" : "❌排錯"}</b>
                 </div>`;
               })
@@ -1062,7 +1449,7 @@
                       <div style="font-weight:800;color:#fde047;">第 ${idx + 1} 把（${rl.mode === "blind10" ? "盲按10s" : "西部拔槍"}）${rl.winnerId ? `➜ 🏆 ${esc(pMap[rl.winnerId]?.name || rl.winnerId)} 拿 1 勝` : "➜ 重賽"}</div>
                       <div class="muted-xs">${Object.entries(rl.times || {})
                         .map(([pid, v]) => {
-                          const nm = pMap[pid]?.name || pid;
+                          const nm = esc(pMap[pid]?.name || pid);
                           if (rl.mode === "blind10") return v < 0 ? `${nm}:棄權` : `${nm}:${(v / 1000).toFixed(3)}s`;
                           return v < 0 ? `${nm}:偷跑` : `${nm}:${v}ms`;
                         })
@@ -1239,11 +1626,20 @@
       const localDraw = this.localDrawState[table.id];
       const activeLocal =
         localDraw && localDraw.roundSeq === roundSeq ? localDraw : null;
+      const rawBlind = this.blindStopwatchStart[table.id];
+      const localBlindStart =
+        rawBlind && typeof rawBlind === "object" && rawBlind.roundSeq === roundSeq
+          ? rawBlind.startedAt
+          : 0;
       const canSwitchMode =
-        isHost && !activeLocal && Object.keys(times).length === 0 && roundSeq === 1;
+        isHost && !activeLocal && !localBlindStart && Object.keys(times).length === 0 && roundSeq === 1;
+      const gCfg = { ...CFG.DEFAULTS, ...(ctx?.globalCfg || {}) };
+      const qdUnit = Number(table.entry_pts) || Number(gCfg.partyEntryPts) || 15;
+      const qdCap = Math.min(8, Math.max(2, (table.participants || []).length));
+      const qdMult = table.is_happy_hour ? 1 + (Number(gCfg.happyHourBonusRate) || 0.5) : 1;
       const potPreview = table.is_test_run
         ? "0 PT (練習)"
-        : `${Math.round((table.participants || []).length * (Number(table.entry_pts) || 20) * (table.is_happy_hour ? 1.5 : 1))} PT`;
+        : `${Math.round(Math.max(30, qdCap * qdUnit) * qdMult)} PT`;
       const playerMap = {};
       (ctx?.players || []).forEach((p) => (playerMap[p.id] = p));
       parts.forEach((p) => {
@@ -1328,17 +1724,23 @@
                 .join("")}
             </div>
             ${
-              isHost && hasValidScore && tappedCnt < parts.length
-                ? `<button class="btn btn-secondary btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.qdForceSettle('${table.id}')">
-                    🏁 有人離席？截止本把計分
-                  </button>`
+              !Object.values(wins).some((w) => Number(w) >= 2)
+                ? isHost && tappedCnt > 0 && tappedCnt < parts.length
+                  ? `<button class="btn btn-secondary btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.confirmQdForceSettle('${table.id}')">
+                      🏁 有人離席？截止本把計分
+                    </button>`
+                  : allTapped && amIn
+                  ? `<button class="btn btn-gold btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.qdForceSettle('${table.id}', ${roundSeq})">
+                      🔄 全員已鎖定・立即開牌結算本把
+                    </button>`
+                  : ""
                 : ""
             }
           </div>
         `;
       } else {
         // 盲按 10.000 秒精準王 (2~16人，搶 2 勝)
-        const localStart = this.blindStopwatchStart[table.id] || 0;
+        const localStart = localBlindStart;
         const myVal = times[me.id];
         const doneCnt = parts.filter((p) => times[p.id] !== undefined).length;
         const allDone = parts.length > 0 && doneCnt >= parts.length;
@@ -1394,10 +1796,16 @@
                 .join("")}
             </div>
             ${
-              isHost && doneCnt >= 1 && !allDone
-                ? `<button class="btn btn-secondary btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.qdForceSettle('${table.id}')">
-                    🏁 有人離席？截止本把計分
-                  </button>`
+              !Object.values(wins).some((w) => Number(w) >= 2)
+                ? isHost && doneCnt >= 1 && !allDone
+                  ? `<button class="btn btn-secondary btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.confirmQdForceSettle('${table.id}')">
+                      🏁 有人離席？截止本把計分
+                    </button>`
+                  : allDone && amIn
+                  ? `<button class="btn btn-gold btn-xs" style="width:100%;margin-top:8px;" onclick="PartyGamesUI.qdForceSettle('${table.id}', ${roundSeq})">
+                      🔄 全員已拍停・立即開牌結算本把
+                    </button>`
+                  : ""
                 : ""
             }
           </div>
@@ -1443,7 +1851,9 @@
               : ""
           }
           ${
-            isMyTurn
+            gs.loserId
+              ? `<div class="muted-xs" style="text-align:center;color:#fde047;">💥 炸彈已引爆，正在完成積分結算…</div>`
+              : isMyTurn
               ? `<div class="my-cheer-tag" style="text-align:center;margin-bottom:6px;border-color:rgba(251,191,36,0.65);color:#fde047;">
                    🔥 輪到你：請輸入 <b>${low + 1} ～ ${high - 1}</b>
                  </div>
@@ -1578,6 +1988,11 @@
           ? table.participants.find((p) => p.team === myEntry.team && p.id !== me.id)
           : null;
       const statusGridCls = table.participants.length <= 2 ? "cb-grid-2" : "cb-grid-4";
+      const hhMult = table.is_happy_hour
+        ? 1 + (Number(ctx?.globalCfg?.happyHourBonusRate ?? CFG.DEFAULTS.happyHourBonusRate) || 0.5)
+        : 1;
+      const coopPt56 = table.is_test_run ? 0 : Math.round(25 * hhMult);
+      const coopPt78 = table.is_test_run ? 0 : Math.round(40 * hhMult);
 
       return `
         <div class="mini-game-box">
@@ -1585,7 +2000,7 @@
             <span class="badge-pill">第 ${qIdx + 1} / ${questions.length} 題</span>
             ${
               isCoop2
-                ? `<span class="gold-text">💞 同步 <b>${scores.team_A || 0}</b> 題（5~6題 +25 / 7~8題 +40 PT）</span>`
+                ? `<span class="gold-text">💞 同步 <b>${scores.team_A || 0}</b> 題（${table.is_test_run ? "練習局 0 分" : `5~6題 +${coopPt56} / 7~8題 +${coopPt78} PT`}）</span>`
                 : myPartner
                 ? `<span class="gold-text">🤝 你的搭檔：<b>${esc(myPartner.name)}</b></span>`
                 : ""
@@ -1667,26 +2082,34 @@
       `;
     },
 
-    // ==================== 5. 🔢 數字順風耳（左／中／右三區塊清晰排版！） ====================
-    renderIto(table, gs, me, amIn, isHost, playerMap) {
+    // ==================== 5. 🔢 數字順風耳（可收合打字同步舉例 ＋ 小到大地標式漸層排序！） ====================
+    renderIto(table, gs, me, amIn, isHost, playerMap, ctx = null) {
       const secretMap = gs.secretNumbers || {};
+      const cluesMap = gs.clues || {};
       const myNum = secretMap[me.id];
+      const myClue = cluesMap[me.id] || "";
       const order = gs.proposedOrder || table.participants.map((p) => p.id);
       const theme = gs.theme || { title: "荒島求生物品實用度", low: "1：廢物", high: "100：神器" };
       const pCnt = table.participants.length;
       const baseNet = window.PartyEngine.getItoBaseNetProfit(pCnt);
+      const hhRate = Number(ctx?.globalCfg?.happyHourBonusRate ?? CFG.DEFAULTS.happyHourBonusRate) || 0.5;
+      const itoPartPt = Number(ctx?.globalCfg?.partyPartPts ?? CFG.DEFAULTS.partyPartPts ?? 5);
+      const displayNet = table.is_test_run
+        ? 0
+        : Math.round(baseNet * (table.is_happy_hour ? 1 + hhRate : 1));
       const cleanLow = String(theme.low || "").replace(/^1\s*[:：]\s*/, "");
       const cleanHigh = String(theme.high || "").replace(/^100\s*[:：]\s*/, "");
       const hostName =
         playerMap[table.host_id]?.name ||
         table.participants.find((x) => x.id === table.host_id)?.name ||
         "桌長";
+      const writtenCount = table.participants.filter((p) => String(cluesMap[p.id] || "").trim()).length;
 
       return `
         <div class="mini-game-box">
           <div class="q-title">🔢 主題：${esc(theme.title)}</div>
           <div class="muted-xs" style="margin-bottom:6px;color:#fcd34d;">
-            🤝 ${pCnt} 人合作：由小排到大過關每人 <b>+${baseNet} PT</b>（排錯亦得 +5 PT）
+            🤝 ${pCnt} 人合作：由小排到大過關每人 <b>+${displayNet} PT</b>${table.is_happy_hour && !table.is_test_run ? `（🔥含 +${Math.round(hhRate * 100)}% 加成）` : ""}${table.is_test_run ? "（練習局 0 分）" : `（排錯亦得 +${itoPartPt} PT）`}
           </div>
 
           <!-- e: 左／中／右三個獨立清晰文字區塊 -->
@@ -1697,7 +2120,7 @@
             </div>
             <div class="spec-col spec-mid">
               <div class="spec-tag">🗣️ 暗示規則</div>
-              <div class="spec-mid-hint">口頭舉例<br>禁說數字<br>小 ➔ 大</div>
+              <div class="spec-mid-hint">口頭或打字<br>禁說數字<br>小 ➔ 大</div>
             </div>
             <div class="spec-col spec-high">
               <div class="spec-tag">最大端 100</div>
@@ -1714,13 +2137,55 @@
               : `<div class="muted-xs" style="text-align:center;margin:6px 0;">🙈 翻牌時同步揭曉全員數字</div>`
           }
 
-          <div class="sub-label" style="margin-top:10px;">
+          <!-- a: 隱藏折疊選單：打字寫入舉例答案並同步全員觀看 -->
+          <details class="ito-clue-drawer" data-detail-key="ito_clue_${table.id}" style="margin-top:10px;">
+            <summary class="ito-clue-summary">
+              <span>✍️ 隱藏選單：打字寫下提示 ＆ 查看大家答案</span>
+              <span class="q-tag ${writtenCount >= pCnt ? "q-ok" : "q-cheer"}">${writtenCount}/${pCnt} 已填 ▾</span>
+            </summary>
+            <div class="ito-clue-body">
+              ${
+                amIn && !gs.revealed
+                  ? `<div style="display:flex;gap:6px;margin-bottom:8px;">
+                       <input type="text" id="ito-clue-inp-${table.id}" class="input-dark" maxlength="40"
+                         placeholder="輸入你的舉例提示（禁寫數字，例：濕掉的衛生紙）"
+                         value="${esc(myClue)}"
+                         oninput="this.dataset.dirty='1'"
+                         onkeydown="if(event.key==='Enter') PartyGamesUI.submitItoClue('${table.id}')">
+                       <button type="button" class="btn btn-gold btn-sm" style="flex-shrink:0;" onclick="PartyGamesUI.submitItoClue('${table.id}')">
+                         ${myClue ? "更新" : "送出"}
+                       </button>
+                     </div>`
+                  : ""
+              }
+              <div class="ito-clue-list">
+                ${table.participants
+                  .map((p) => {
+                    const pl = playerMap[p.id] || p;
+                    const txt = String(cluesMap[p.id] || "").trim();
+                    return `<div class="ito-clue-item">
+                      <b>${esc(pl.name)}${p.id === me.id ? "（我）" : ""}</b>
+                      <span class="${txt ? "ito-clue-val" : "muted-xs"}">${txt ? `💬 ${esc(txt)}` : "⏳ 尚未填寫（可口頭講）"}</span>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+          </details>
+
+          <div class="sub-label" style="margin-top:12px;">
             ${
               isHost || gs.revealed
-                ? "👇 由小排到大調整順序："
-                : `👇 暫定順序（討論後由桌長【${esc(hostName)}】排序翻牌）：`
+                ? "👇 請由【最上面最小 1】排到【最下面最大 100】："
+                : `👇 暫定順序（由上小 ➔ 下大，由桌長【${esc(hostName)}】調整翻牌）：`
             }
           </div>
+
+          <div class="ito-scale-cap ito-scale-min">
+            <span>⬇️ 最小端（接近 1）</span>
+            <b>${esc(cleanLow || theme.low)}</b>
+          </div>
+
           <div class="ito-order-list">
             ${order
               .map((pid, idx) => {
@@ -1730,12 +2195,29 @@
                 const botHintVal = isBot
                   ? Math.max(2, Math.min(99, (secretMap[pid] || 50) + (idx % 2 === 0 ? 3 : -3)))
                   : 0;
-                return `<div class="ito-row ito-row-grid">
-                  <span class="cb-block-mid st-cyan">#${idx + 1} 小</span>
+                const clueTxt = String(cluesMap[pid] || "").trim();
+                const isFirst = idx === 0;
+                const isLast = idx === order.length - 1;
+                const ratio = order.length <= 1 ? 0 : idx / (order.length - 1);
+                const hue = Math.round(198 - ratio * 172); // 198 (冷藍小) -> 26 (暖橘紅大)
+                const rankTag = isFirst
+                  ? "最小 #1"
+                  : isLast
+                  ? `最大 #${idx + 1}`
+                  : `第 ${idx + 1}`;
+                return `<div class="ito-row ito-row-grid" style="border-left:4px solid hsl(${hue}, 82%, 58%);">
+                  <span class="ito-rank-pill" style="background:hsla(${hue},82%,52%,0.22);border-color:hsla(${hue},82%,58%,0.55);color:hsl(${hue},95%,78%);">${rankTag}</span>
                   <div class="cb-cell-main" title="${esc(pl.name)}">
-                    ${esc(pl.name)}${
-                      !gs.revealed && isBot
-                        ? ` <small class="muted-xs">(🤖約${botHintVal})</small>`
+                    <div style="font-weight:800;">
+                      ${esc(pl.name)}${
+                        !gs.revealed && isBot
+                          ? ` <small class="muted-xs">(🤖約${botHintVal})</small>`
+                          : ""
+                      }
+                    </div>
+                    ${
+                      clueTxt
+                        ? `<div class="ito-inline-clue">💬 ${esc(clueTxt)}</div>`
                         : ""
                     }
                   </div>
@@ -1744,8 +2226,8 @@
                       ? `<span class="cb-block-stat st-gold">🎯 ${secretMap[pid]}</span>`
                       : isHost
                       ? `<span style="display:inline-flex;gap:4px;flex-shrink:0;">
-                          <button class="btn-icon" ${idx === 0 ? "disabled" : ""} onclick="PartyGamesUI.moveIto('${table.id}', ${idx}, -1)">⬆️</button>
-                          <button class="btn-icon" ${idx === order.length - 1 ? "disabled" : ""} onclick="PartyGamesUI.moveIto('${table.id}', ${idx}, 1)">⬇️</button>
+                          <button class="btn-icon" ${isFirst ? "disabled" : ""} onclick="PartyGamesUI.moveIto('${table.id}', ${idx}, -1)">⬆️</button>
+                          <button class="btn-icon" ${isLast ? "disabled" : ""} onclick="PartyGamesUI.moveIto('${table.id}', ${idx}, 1)">⬇️</button>
                         </span>`
                       : `<span class="cb-block-stat st-wait">待翻牌</span>`
                   }
@@ -1753,9 +2235,15 @@
               })
               .join("")}
           </div>
+
+          <div class="ito-scale-cap ito-scale-max">
+            <span>⬆️ 最大端（接近 100）</span>
+            <b>${esc(cleanHigh || theme.high)}</b>
+          </div>
+
           ${
             isHost && !gs.revealed
-              ? `<button class="btn btn-gold" style="width:100%;margin-top:10px;" onclick="PartyGamesUI.revealIto('${table.id}')">🃏 鎖定順序・翻牌開獎！</button>`
+              ? `<button class="btn btn-gold" style="width:100%;margin-top:10px;" onclick="PartyGamesUI.confirmRevealIto('${table.id}')">🃏 鎖定順序・翻牌開獎！</button>`
               : !gs.revealed
               ? `<div class="muted-xs" style="text-align:center;margin-top:8px;color:#fcd34d;">👑 等待桌長 <b>${esc(hostName)}</b> 確認順序並翻牌…</div>`
               : ""
@@ -1775,14 +2263,22 @@
     ensureFiveSecTicker() {
       if (this._fiveSecInterval) return;
       this._fiveSecInterval = setInterval(() => {
+        const overlay = document.getElementById("game-room-overlay");
+        const ctx = window.PartyApp?.getContext ? window.PartyApp.getContext() : null;
         const nodes = document.querySelectorAll(".fs-live-timer");
-        if (!nodes.length) {
+        if (
+          !nodes.length ||
+          !overlay ||
+          overlay.classList.contains("hidden") ||
+          (ctx && !this.isPartySceneOpen(ctx))
+        ) {
           clearInterval(this._fiveSecInterval);
           this._fiveSecInterval = null;
           return;
         }
         const now = window.PartyDB.serverNowMs;
         let anyExpiredJustNow = false;
+        let anyStillRunning = false;
         nodes.forEach((el) => {
           const st = Number(el.getAttribute("data-started") || 0);
           if (!st) return;
@@ -1796,6 +2292,7 @@
               el.textContent = "⏰ 8 秒時間到！";
             }
           } else {
+            anyStillRunning = true;
             el.classList.remove("time-up");
             const txt = `${rem.toFixed(1)} 秒`;
             if (el.textContent !== txt) el.textContent = txt;
@@ -1804,6 +2301,10 @@
         if (anyExpiredJustNow) {
           window.PartyFX.playTone("fire");
           window.PartyFX.haptic("heavy");
+        }
+        if (!anyStillRunning) {
+          clearInterval(this._fiveSecInterval);
+          this._fiveSecInterval = null;
         }
       }, 60);
     },
@@ -1918,8 +2419,8 @@
                         </div>`
                      : canVote
                      ? `<div class="grid-2-btns" style="margin-top:8px;">
-                          <button class="btn btn-emerald" onclick="PartyGamesUI.judgeFiveSec('${table.id}', true)">✅ 講滿 3 個 (+1)</button>
-                          <button class="btn btn-danger" onclick="PartyGamesUI.judgeFiveSec('${table.id}', false)">❌ 卡詞／超時 (+0)</button>
+                          <button class="btn btn-emerald" onclick="PartyGamesUI.judgeFiveSec('${table.id}', true, ${turn})">✅ 講滿 3 個 (+1)</button>
+                          <button class="btn btn-danger" onclick="PartyGamesUI.judgeFiveSec('${table.id}', false, ${turn})">❌ 卡詞／超時 (+0)</button>
                         </div>`
                      : `<div class="muted-xs" style="text-align:center;">等待對手判定是否講滿 3 個</div>`
                  }`
@@ -1940,9 +2441,14 @@
     },
 
     async submitSwitchWinners(tableId) {
-      const picked = [...(this.localSwitchWinners[tableId] || [])];
+      const ctx = window.PartyApp.getContext();
+      const tbl = (ctx.tables || []).find((t) => t.id === tableId);
+      const activeIds = new Set((tbl?.participants || []).filter((p) => !p.forfeited).map((p) => p.id));
+      const picked = [...(this.localSwitchWinners[tableId] || [])].filter(
+        (id) => activeIds.size === 0 || activeIds.has(id)
+      );
       if (picked.length === 0) {
-        window.PartyApp.toast("請至少點選 1 位本局獲勝贏家！");
+        window.PartyApp.toast("請至少點選 1 位仍在場的本局獲勝贏家！");
         return;
       }
       delete this.localSwitchWinners[tableId];
@@ -1954,27 +2460,56 @@
       const confirmedBy = table.confirmed_by || [];
 
       if (proposed && proposed.length > 0) {
+        const activePartsProp = (table.participants || []).filter((p) => !p.forfeited);
+        const isAllTieProp =
+          table.game_type === "switch_free" &&
+          activePartsProp.length >= 2 &&
+          activePartsProp.every((p) => proposed.includes(p.id));
         const names = proposed
           .map((id) => (id === "__coop_fail__" ? "闖關失敗" : playerMap[id]?.name || id))
           .join("、");
+        const tieNote = isAllTieProp
+          ? "（全員並列平手完賽）"
+          : proposed.length > 1
+          ? `（${proposed.length} 人並列平分榮譽池）`
+          : "";
         if (!amIn) {
           return `
             <div class="settle-confirm-box">
-              <div>⚖️ 選手申報賽果：贏家為 <b class="gold-text">${esc(names)}</b>${proposed.length > 1 ? "（並列平分榮譽池）" : ""}</div>
+              <div>⚖️ 選手申報賽果：贏家為 <b class="gold-text">${esc(names)}</b>${tieNote}</div>
               <div class="muted-xs" style="margin-top:4px;">⏳ 等待另一位參賽選手按下確認結算中…</div>
             </div>
           `;
         }
         const alreadyConfirmed = confirmedBy.includes(me.id);
+        const confirmedSet = new Set(confirmedBy);
+        const proposedSet = new Set(proposed);
+        const activeNonWinners = activePartsProp.filter(
+          (p) => !proposedSet.has(p.id)
+        );
+        const loserAlreadyConfirmed = activeNonWinners.some((p) => confirmedSet.has(p.id));
+        const isCoWinnerBlocked =
+          !isAllTieProp &&
+          !proposed.includes("__pvp_tie__") &&
+          !proposed.includes("__coop_fail__") &&
+          activeNonWinners.length > 0 &&
+          !loserAlreadyConfirmed &&
+          proposedSet.has(me.id);
         return `
           <div class="settle-confirm-box">
-            <div>⚖️ 待確認賽果：贏家為 <b class="gold-text">${esc(names)}</b>${proposed.length > 1 ? `（${proposed.length} 人並列平分榮譽池）` : ""}</div>
-            <div class="muted-xs" style="margin:4px 0 8px;">需另一位參賽選手按下確認，即自動發放獎勵積分！</div>
+            <div>⚖️ 待確認賽果：贏家為 <b class="gold-text">${esc(names)}</b>${tieNote}</div>
+            <div class="muted-xs" style="margin:4px 0 8px;">${
+              activeNonWinners.length > 0 && !isAllTieProp
+                ? loserAlreadyConfirmed
+                  ? "已有未入選對手提報，待贏家或另一位參賽選手按下確認即自動發放獎勵積分！"
+                  : "須由未入選之對手按下確認，即自動發放獎勵積分！"
+                : "需另一位參賽選手按下確認，即自動發放獎勵積分！"
+            }</div>
             <div class="host-row">
               ${
-                !alreadyConfirmed
+                !alreadyConfirmed && !isCoWinnerBlocked
                   ? `<button class="btn btn-emerald" onclick="PartyGamesUI.confirmWinner('${table.id}')">✅ 確認無誤・發放獎勵積分</button>`
-                  : `<span class="muted-sm">⏳ 已送出，等待對手按確認…</span>`
+                  : `<span class="muted-sm">⏳ ${isCoWinnerBlocked ? "等待未入選之對手按確認…" : "已送出，等待對手按確認…"}</span>`
               }
               <button class="btn btn-ghost btn-sm" onclick="PartyGamesUI.resetProposal('${table.id}')">重選贏家</button>
             </div>
@@ -1982,7 +2517,7 @@
         `;
       }
 
-      if (table.game_type !== "switch_free") return "";
+      if (table.game_type !== "switch_free" || this.isPhase2Settling(table)) return "";
       if (!amIn) {
         return `
           <div class="mini-game-box" style="text-align:center;">
@@ -1994,8 +2529,14 @@
       }
 
       const activeParts = (table.participants || []).filter((p) => !p.forfeited);
-      const pickedSet = this.localSwitchWinners[table.id] || new Set();
-      const hhMult = table.is_happy_hour ? 1.5 : 1;
+      const activeIdSet = new Set(activeParts.map((p) => p.id));
+      const rawPickedSet = this.localSwitchWinners[table.id] || new Set();
+      const pickedSet = new Set([...rawPickedSet].filter((id) => activeIdSet.has(id)));
+      if (this.localSwitchWinners[table.id] && pickedSet.size !== rawPickedSet.size) {
+        this.localSwitchWinners[table.id] = pickedSet;
+      }
+      const hhRateCfg = Number(window.PartyApp?.data?.globalCfg?.happyHourBonusRate ?? CFG.DEFAULTS.happyHourBonusRate) || 0.5;
+      const hhMult = table.is_happy_hour ? 1 + hhRateCfg : 1;
       const fullPot = Math.round(
         Math.max(30, Math.min(8, (table.participants || []).length) * (Number(table.entry_pts) || 15)) *
           hhMult
@@ -2025,7 +2566,7 @@
               pickedSet.size === 0
                 ? "請點選獲勝贏家"
                 : allSelectedAsTie
-                ? "⚖️ 全員並列平手完賽"
+                ? `⚖️ 全員並列平手完賽（+${Number(window.PartyApp?.data?.globalCfg?.partyTiePts ?? CFG.DEFAULTS.partyTiePts ?? 10)} PT）`
                 : table.is_test_run
                 ? `🏆 送出 ${pickedSet.size} 位贏家 (0分)`
                 : `🏆 送出 ${pickedSet.size} 位贏家請對手確認（+${perWinShare} PT）`
@@ -2038,6 +2579,7 @@
     // ==================== 開桌彈窗與互動 Actions ====================
     openCreateModal(forceTestOnly = false) {
       const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
       const existingActive = this.getMyActiveTable(ctx.me?.id, ctx.tables);
       if (existingActive) {
         window.PartyApp.toast(
@@ -2089,8 +2631,18 @@
     },
 
     closeModal() {
+      const noteEl = document.getElementById("custom-table-note");
+      if (noteEl) noteEl.value = "";
       const modal = document.getElementById("party-modal");
-      if (modal) modal.classList.add("hidden");
+      if (modal) {
+        if (document.activeElement && modal.contains(document.activeElement) && typeof document.activeElement.blur === "function") {
+          try {
+            document.activeElement.blur();
+          } catch (_) {}
+        }
+        modal.classList.add("hidden");
+      }
+      window.PartyApp?.syncKbdOpenState?.();
     },
 
     renderCreateModalInner() {
@@ -2104,7 +2656,9 @@
 
       const ctx = window.PartyApp.getContext();
       const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-      const dayKey = g.activeDayKey || "2026-12-31";
+      const dayKey = window.PartyApp.getEffectiveDayKey
+        ? window.PartyApp.getEffectiveDayKey(ctx)
+        : g.activeDayKey || "2026-12-31";
       const isWarmup = ctx.sceneInfo?.scene === "pre_event";
 
       const selectedMeta =
@@ -2225,8 +2779,9 @@
     },
 
     async confirmCreateTable() {
-      return window.PartyDB.withLock("create_table", async () => {
+      return window.PartyDB.withLock("party_seat_cheer_op", async () => {
         const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx, { closeModalOnBlock: true })) return;
         const existingActive = this.getMyActiveTable(ctx.me?.id, ctx.tables);
         if (existingActive) {
           this.closeModal();
@@ -2237,7 +2792,9 @@
           return;
         }
         const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
-        const dayKey = g.activeDayKey || "2026-12-31";
+        const dayKey = window.PartyApp.getEffectiveDayKey
+          ? window.PartyApp.getEffectiveDayKey(ctx)
+          : g.activeDayKey || "2026-12-31";
         const isWarmup = ctx.sceneInfo?.scene === "pre_event";
         const gm = CFG.PARTY_GAMES.find((x) => x.id === this.activeModalGame) || CFG.PARTY_GAMES[0];
         const testUsed = isWarmup
@@ -2305,6 +2862,15 @@
         this.closeModal();
         this.activeRoomTableId = tableId;
         this.minimizedRoomIds.delete(tableId);
+        window.PartyDB.pushNotifEvent({
+          kind: "table_open",
+          actorId: ctx.me.id,
+          title: `🔥 房主【${ctx.me.name}】開新賽桌囉！`,
+          body: `【${ctx.me.name}】正在揪團玩「${title}」，點此進房參賽或應援！`,
+          payload: { action: "open_table", tableId },
+          dedupBucket: "tables",
+          dedupKey: tableId,
+        });
         window.PartyFX.playTone("bell");
         await window.PartyApp.refreshAll();
       });
@@ -2313,7 +2879,7 @@
     async nudgeTablePlayers(tableId) {
       return window.PartyDB.withLock(`nudge_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
-        if (!ctx.me) return;
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
         const now = window.PartyDB.serverNowMs;
         let coolLeft = 0;
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
@@ -2337,6 +2903,25 @@
           }
           return;
         }
+        const snap = tx.snapshot;
+        if (snap) {
+          const gm = CFG.PARTY_GAMES.find((x) => x.id === snap.game_type) || CFG.PARTY_GAMES[0];
+          const pList = snap.participants || [];
+          const lack =
+            snap.game_type === "soul_sync_2v2" && pList.length === 3
+              ? 1
+              : Math.max(0, (gm.minPlayers || 2) - pList.length);
+          window.PartyDB.pushNotifEvent({
+            kind: "table_nudge",
+            actorId: ctx.me.id,
+            excludeIds: pList.map((p) => p.id),
+            title: `📢 房主【${ctx.me.name}】在催人開戰啦！`,
+            body: `「${snap.title || "派對賽桌"}」${lack > 0 ? `還差 ${lack} 人` : "人數已齊"}，快來進房參賽或應援！`,
+            payload: { action: "open_table", tableId },
+            dedupBucket: "nudges",
+            dedupKey: `${tableId}_${now}`,
+          });
+        }
         window.PartyFX.playTone("bell");
         window.PartyFX.haptic("medium");
         window.PartyApp.toast(`📢 已以房主【${ctx.me.name}】名義向全場發送催人推播！`);
@@ -2345,48 +2930,51 @@
     },
 
     async startTestWithBots(tableId) {
-      const ctx = window.PartyApp.getContext();
-      const table = (ctx.tables || []).find((t) => t.id === tableId);
-      if (!table || !table.is_test_run || table.status !== "open") return;
-      const gm = CFG.PARTY_GAMES.find((x) => x.id === table.game_type) || CFG.PARTY_GAMES[0];
-      const parts = [...(table.participants || [])];
-      const needed =
-        table.game_type === "soul_sync_2v2" && parts.length === 3
-          ? 4
-          : Math.max(gm.minPlayers, parts.length);
-      const botNames = ["🤖 AI陪練員A", "🤖 AI陪練員B", "🤖 AI陪練員C"];
-      let bIdx = 0;
-      while (parts.length < needed && bIdx < botNames.length) {
-        const bid = `bot_${bIdx + 1}`;
-        if (!parts.some((p) => p.id === bid)) {
-          const team =
-            table.game_type === "soul_sync_2v2"
-              ? parts.length < 2
-                ? "team_A"
-                : "team_B"
-              : "";
-          parts.push({
-            id: bid,
-            name: botNames[bIdx],
-            isBot: true,
-            isScoring: false,
-            team,
-            teamLabel: team === "team_A" ? "A組" : team === "team_B" ? "B組" : "",
-          });
-        }
-        bIdx++;
-      }
-      await window.PartyDB.update("tables", `id=eq.${encodeURIComponent(tableId)}`, {
-        participants: parts,
+      return window.PartyDB.withLock(`bots_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx)) return;
+        const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+          if (!cur || !cur.is_test_run || cur.status !== "open") return undefined;
+          const gm = CFG.PARTY_GAMES.find((x) => x.id === cur.game_type) || CFG.PARTY_GAMES[0];
+          const parts = [...(cur.participants || [])];
+          const needed =
+            cur.game_type === "soul_sync_2v2" && parts.length === 3
+              ? 4
+              : Math.max(gm.minPlayers, parts.length);
+          const botNames = ["🤖 AI陪練員A", "🤖 AI陪練員B", "🤖 AI陪練員C"];
+          let bIdx = 0;
+          while (parts.length < needed && bIdx < botNames.length) {
+            const bid = `bot_${bIdx + 1}`;
+            if (!parts.some((p) => p.id === bid)) {
+              let team = "";
+              if (cur.game_type === "soul_sync_2v2") {
+                const cntA = parts.filter((p) => p.team === "team_A").length;
+                team = cntA < 2 ? "team_A" : "team_B";
+              }
+              parts.push({
+                id: bid,
+                name: botNames[bIdx],
+                isBot: true,
+                isScoring: false,
+                team,
+                teamLabel: team === "team_A" ? "A組" : team === "team_B" ? "B組" : "",
+              });
+            }
+            bIdx++;
+          }
+          cur.participants = parts;
+          return cur;
+        });
+        if (!tx.committed) return;
+        await window.PartyApp.refreshAll();
+        await this.startTable(tableId);
       });
-      await window.PartyApp.refreshAll();
-      await this.startTable(tableId);
     },
 
     async joinTable(tableId) {
-      return window.PartyDB.withLock(`join_${tableId}`, async () => {
+      return window.PartyDB.withLock("party_seat_cheer_op", async () => {
         const ctx = window.PartyApp.getContext();
-        if (!ctx.me) return;
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
         const existingActive = this.getMyActiveTable(ctx.me.id, ctx.tables);
         if (existingActive && existingActive.id !== tableId) {
           window.PartyApp.toast(
@@ -2459,16 +3047,22 @@
             const gmName = abortReason.split(":")[1] || "本遊戲";
             window.PartyApp.toast(`🧪 你已使用過【${gmName}】的 1 次免費測試機會，請參加正式賽桌！`);
           } else if (abortReason.startsWith("low_pt:")) {
-            const req = abortReason.split(":")[1];
-            window.PartyApp.toast(
-              `💰 目前積分不足 ${req} PT！可等明早 08:00 自動補滿回 ${g.dailyFloorPoints || 300} PT！`
-            );
+            window.PartyApp.toast("⚠️ 無法加入此賽桌，請重新整理後再試！");
           } else if (abortReason === "already") {
             this.activeRoomTableId = tableId;
             this.minimizedRoomIds.delete(tableId);
           }
           await window.PartyApp.refreshAll();
           return;
+        }
+
+        // 若進桌前曾押過本桌場邊應援，加入參賽瞬間自動刪除自己的應援（封死同桌邊參賽邊應援套利！）
+        const myCheerIds = new Set([`chr_${tableId}_${ctx.me.id}`]);
+        (ctx.cheers || [])
+          .filter((c) => c.table_id === tableId && c.supporter_id === ctx.me.id)
+          .forEach((c) => myCheerIds.add(c.id));
+        for (const cid of myCheerIds) {
+          await window.PartyDB.remove("cheers", `id=eq.${encodeURIComponent(cid)}`).catch(() => {});
         }
 
         this.activeRoomTableId = tableId;
@@ -2503,7 +3097,7 @@
     },
 
     async leaveTable(tableId) {
-      return window.PartyDB.withLock(`leave_${tableId}`, async () => {
+      return window.PartyDB.withLock("party_seat_cheer_op", async () => {
         const ctx = window.PartyApp.getContext();
         if (!ctx.me) return;
         if (this.activeRoomTableId === tableId) this.activeRoomTableId = null;
@@ -2516,24 +3110,49 @@
       });
     },
 
-    async cancelTable(tableId) {
+    confirmCancelTable(tableId) {
       const ctx = window.PartyApp.getContext();
       const table = (ctx.tables || []).find((t) => t.id === tableId);
       if (!table || table.status !== "open") return;
-      const tableCheers = (ctx.cheers || []).filter((c) => c.table_id === tableId);
-      for (const c of tableCheers) {
-        await window.PartyDB.remove("cheers", `id=eq.${encodeURIComponent(c.id)}`);
-      }
-      await window.PartyDB.update("tables", `id=eq.${encodeURIComponent(tableId)}`, {
-        status: "cancelled",
+      const cnt = (table.participants || []).length;
+      window.PartyApp.confirmModal(
+        "🚫 取消這張賽桌？",
+        `確定要取消【${table.title}】嗎？\n目前已有 ${cnt} 位玩家在房內，取消後所有人會回到大廳。`,
+        "🚫 確定取消賽桌",
+        () => this.cancelTable(tableId),
+        true
+      );
+    },
+
+    async cancelTable(tableId) {
+      return window.PartyDB.withLock(`cancel_${tableId}`, async () => {
+        const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+          if (!cur || cur.status !== "open") return undefined;
+          cur.status = "cancelled";
+          return cur;
+        });
+        if (!tx.committed) {
+          window.PartyApp.toast("⚠️ 此賽桌已開戰或已取消！");
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        const netCheers = await window.PartyDB.select(
+          "cheers",
+          `table_id=eq.${encodeURIComponent(tableId)}`,
+          { forceNetwork: true }
+        ).catch(() => []);
+        for (const c of netCheers || []) {
+          await window.PartyDB.remove("cheers", `id=eq.${encodeURIComponent(c.id)}`);
+        }
+        window.PartyDB.remove("theme_responses", `session_id=eq.${encodeURIComponent(tableId)}`).catch(() => {});
+        await window.PartyApp.refreshAll();
       });
-      await window.PartyApp.refreshAll();
     },
 
     async cancelMyCheer(tableId) {
-      return window.PartyDB.withLock(`cancel_cheer_${tableId}`, async () => {
+      return window.PartyDB.withLock("party_seat_cheer_op", async () => {
         const ctx = window.PartyApp.getContext();
-        if (!ctx.me) return;
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
         const freshRows = await window.PartyDB.select(
           "tables",
           `id=eq.${encodeURIComponent(tableId)}`,
@@ -2554,10 +3173,32 @@
     },
 
     async placeCheer(tableId, pickKey, pickLabel) {
-      return window.PartyDB.withLock(`cheer_${tableId}`, async () => {
+      return window.PartyDB.withLock("party_seat_cheer_op", async () => {
         const ctx = window.PartyApp.getContext();
-        const table = (ctx.tables || []).find((t) => t.id === tableId);
-        if (!table || table.status !== "open" || table.is_test_run) return;
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
+        const freshRows = await window.PartyDB.select(
+          "tables",
+          `id=eq.${encodeURIComponent(tableId)}`,
+          { forceNetwork: true }
+        ).catch(() => null);
+        const table = (freshRows && freshRows[0]) || (ctx.tables || []).find((t) => t.id === tableId);
+        if (!table || table.status !== "open" || table.is_test_run) {
+          window.PartyApp.toast("⚠️ 賽局已經開戰或結束，無法再送出應援預測囉！");
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        if ((table.participants || []).some((p) => p.id === ctx.me.id)) {
+          window.PartyApp.toast("⚔️ 你是本桌參賽選手，不能幫自己這桌應援預測喔！");
+          return;
+        }
+        if (
+          window.PartyEngine.isValidCheerPickForTable &&
+          !window.PartyEngine.isValidCheerPickForTable(pickKey, table)
+        ) {
+          window.PartyApp.toast("⚠️ 場上陣容或模式剛變動，請重新選擇有效的應援對象！");
+          await window.PartyApp.refreshAll();
+          return;
+        }
         const g = { ...CFG.DEFAULTS, ...(ctx.globalCfg || {}) };
         const cheerId = `chr_${tableId}_${ctx.me.id}`;
         const existingCheer = (ctx.cheers || []).find((c) => c.id === cheerId);
@@ -2595,12 +3236,20 @@
     async startTable(tableId) {
       return window.PartyDB.withLock(`start_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
         const banks = ctx.questionBanks || window.DEFAULT_QUESTION_BANKS;
         let errMsg = "";
 
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
           if (!cur || cur.status !== "open") return undefined;
           const parts = [...(cur.participants || [])];
+          const isHostOrGm = cur.host_id === ctx.me.id || window.PartyApp.isGmUnlocked;
+          const isParticipant = parts.some((p) => p.id === ctx.me.id);
+          const countdownDone = Date.parse(cur.opens_until) <= window.PartyDB.serverNowMs;
+          if (!isHostOrGm && !(isParticipant && countdownDone)) {
+            errMsg = "僅限桌長（或集結倒數歸零後的本桌選手）才能開賽喔！";
+            return undefined;
+          }
           const gameMeta = CFG.PARTY_GAMES.find((x) => x.id === cur.game_type) || CFG.PARTY_GAMES[0];
           if (parts.length < gameMeta.minPlayers) {
             errMsg = `至少需要 ${gameMeta.minPlayers} 位選手才能開賽喔！`;
@@ -2664,8 +3313,13 @@
             const pool = Array.from({ length: 100 }, (_, i) => i + 1);
             const picked = window.PartyEngine.shuffle(pool).slice(0, parts.length);
             initGs.secretNumbers = {};
+            initGs.clues = {};
             parts.forEach((p, idx) => {
               initGs.secretNumbers[p.id] = picked[idx];
+              if (String(p.id).startsWith("bot_")) {
+                const approx = Math.max(2, Math.min(99, picked[idx] + (idx % 2 === 0 ? 3 : -3)));
+                initGs.clues[p.id] = `🤖 體感大約 ${approx} 左右`;
+              }
             });
             initGs.theme = window.PartyEngine.shuffle(banks.itoThemes)[0];
             initGs.proposedOrder = parts.map((p) => p.id);
@@ -2692,6 +3346,26 @@
         }
 
         const startedTbl = tx.snapshot;
+        // 📣 開賽瞬間清理已失效或參賽者自己押的場邊預測（對象退桌、2人↔4人變動、本人已加入參賽），直接移除不扣今日應援額度！
+        if (!startedTbl.is_test_run && window.PartyEngine.isValidCheerPickForTable) {
+          try {
+            const partIdSet = new Set((startedTbl.participants || []).map((p) => p.id));
+            const liveCheers = await window.PartyDB.select(
+              "cheers",
+              `table_id=eq.${encodeURIComponent(tableId)}`,
+              { forceNetwork: true }
+            );
+            for (const c of liveCheers || []) {
+              if (
+                c.status === "locked" &&
+                (partIdSet.has(c.supporter_id) ||
+                  !window.PartyEngine.isValidCheerPickForTable(c.pick_key, startedTbl))
+              ) {
+                await window.PartyDB.remove("cheers", `id=eq.${encodeURIComponent(c.id)}`);
+              }
+            }
+          } catch (_) {}
+        }
         // 🧪 測試局：開戰即永久扣除所有真人參與者（房主＋加入者）本款遊戲的 1 次免費試玩機會（暖身局不扣，跨日不重置）
         if (startedTbl.is_test_run && !startedTbl.is_warmup) {
           const humanIds = (startedTbl.participants || [])
@@ -2717,28 +3391,58 @@
 
     // --- 2～16 人 手機毫秒決鬥 (搶 2 勝制！西部拔槍 & 盲按 10.000s，獨立資料列防併發覆蓋！) ---
     async switchQdMode(tableId, mode) {
-      const ctx = window.PartyApp.getContext();
-      const table = (ctx.tables || []).find((t) => t.id === tableId);
-      if (!table || table.host_id !== ctx.me.id) return;
-      delete this.blindStopwatchStart[tableId];
-      this.clearLocalDraw(tableId);
-      await window.PartyDB.transactRow("tables", tableId, (cur) => {
-        if (!cur || cur.status !== "playing") return undefined;
-        const gs = { ...(cur.game_state || {}) };
-        if ((gs.roundSeq || 1) > 1) return undefined;
-        cur.game_state = {
-          ...gs,
-          mode,
-          roundSeq: 1,
-          wins: gs.wins || {},
-          roundLogs: gs.roundLogs || [],
-          ready: {},
-          times: {},
-          fireAt: 0,
-        };
-        return cur;
+      return window.PartyDB.withLock(`qd_res_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (!ctx?.me || !this.ensurePartySceneAllowed(ctx)) return;
+        const table = (ctx.tables || []).find((t) => t.id === tableId);
+        if (!table || table.status !== "playing" || table.host_id !== ctx.me.id) return;
+        const curMode = table.game_state?.mode || "draw";
+        if (curMode === mode) return;
+        // 聯網核對目前模式第 1 輪是否已有選手搶拍完畢，並清理目標模式可能殘留的舊第 1 輪紀錄，徹底杜絕來回切換復活幽靈紀錄！
+        const curKey = `qd_time_${curMode}_1`;
+        const targetKey = `qd_time_${mode}_1`;
+        const freshResps = await window.PartyDB.select(
+          "theme_responses",
+          `session_id=eq.${encodeURIComponent(tableId)}`,
+          { forceNetwork: true }
+        ).catch(() => null);
+        const activeIds = new Set((table.participants || []).filter((p) => !p.forfeited).map((p) => p.id));
+        const hasR1Score = (freshResps || []).some(
+          (r) =>
+            r.step_key === curKey &&
+            activeIds.has(r.player_id) &&
+            r.payload &&
+            r.payload.ms !== undefined
+        );
+        if (hasR1Score) {
+          window.PartyApp.toast("已有選手完成本輪搶拍，無法再切換模式喔！");
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        const staleTargetRows = (freshResps || []).filter((r) => r.step_key === targetKey);
+        for (const sr of staleTargetRows) {
+          await window.PartyDB.remove("theme_responses", `id=eq.${encodeURIComponent(sr.id)}`).catch(() => {});
+        }
+        delete this.blindStopwatchStart[tableId];
+        this.clearLocalDraw(tableId);
+        await window.PartyDB.transactRow("tables", tableId, (cur) => {
+          if (!cur || cur.status !== "playing" || cur.host_id !== ctx.me.id) return undefined;
+          const gs = { ...(cur.game_state || {}) };
+          if ((gs.roundSeq || 1) > 1) return undefined;
+          cur.game_state = {
+            ...gs,
+            mode,
+            roundSeq: 1,
+            wins: gs.wins || {},
+            roundLogs: gs.roundLogs || [],
+            ready: {},
+            times: {},
+            fireAt: 0,
+          };
+          return cur;
+        });
+        await window.PartyApp.refreshAll();
       });
-      await window.PartyApp.refreshAll();
     },
 
     clearLocalDraw(tableId) {
@@ -2750,22 +3454,44 @@
     // 🔫 公平版西部拔槍：每支手機「本地獨立」隨機倒數，於本機螢幕真正變紅那一幀開始計時，只上傳純反應毫秒數！
     qdStartLocalDraw(tableId) {
       const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
       const table = (ctx.tables || []).find((t) => t.id === tableId);
       if (!table || table.status !== "playing") return;
       const roundSeq = (table.game_state && table.game_state.roundSeq) || 1;
+      const expectedMode = (table.game_state && table.game_state.mode) || "draw";
+      if (expectedMode !== "draw") return;
       this.clearLocalDraw(tableId);
       window.PartyFX.unlockAudio();
       const delay = 2400 + Math.floor(Math.random() * 2600);
-      const st = { roundSeq, phase: "armed", firedAt: 0, timer: null };
+      const st = {
+        mode: "draw",
+        roundSeq,
+        phase: "armed",
+        armedAt: performance.now(),
+        firedAt: 0,
+        timer: null,
+      };
       st.timer = setTimeout(() => {
         const cur = this.localDrawState[tableId];
-        if (!cur || cur.phase !== "armed") return;
+        if (!cur || cur !== st || cur.phase !== "armed") return;
+        const liveCtx = window.PartyApp.getContext();
+        const liveTbl = (liveCtx.tables || []).find((t) => t.id === tableId);
+        const overlay = document.getElementById("game-room-overlay");
+        if (
+          !liveTbl ||
+          liveTbl.status !== "playing" ||
+          ((liveTbl.game_state && liveTbl.game_state.mode) || "draw") !== "draw" ||
+          ((liveTbl.game_state && liveTbl.game_state.roundSeq) || 1) !== st.roundSeq ||
+          !this.isPartySceneOpen(liveCtx) ||
+          !overlay ||
+          overlay.classList.contains("hidden")
+        ) {
+          this.clearLocalDraw(tableId);
+          return;
+        }
         cur.phase = "fired";
+        cur.firedAt = performance.now();
         window.PartyApp.render();
-        requestAnimationFrame(() => {
-          const c2 = this.localDrawState[tableId];
-          if (c2 && c2.phase === "fired" && !c2.firedAt) c2.firedAt = performance.now();
-        });
         window.PartyFX.playTone("fire");
         window.PartyFX.haptic("heavy");
       }, delay);
@@ -2779,16 +3505,21 @@
       const tapNow = performance.now();
       let myMs;
       if (st.phase === "armed") {
+        // 350ms 防連點保護：避免玩家狂按兩下「進入待命」按鈕直接誤觸原地出現的搶拍墊判成偷跑出局
+        if (tapNow - (st.armedAt || 0) < 350) return;
         myMs = -1;
       } else if (st.phase === "fired") {
         myMs = Math.max(1, Math.round(tapNow - (st.firedAt || tapNow)));
       } else {
         return;
       }
+      const tappedSeq = st.roundSeq;
+      const tappedMode = st.mode || "draw";
       this.clearLocalDraw(tableId);
       window.PartyFX.haptic("heavy");
 
       const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
       const table = (ctx.tables || []).find((t) => t.id === tableId);
       if (!table || table.status !== "playing") return;
       const gs = { ...(table.game_state || {}) };
@@ -2797,6 +3528,11 @@
         gs,
         ctx.themeResponses
       );
+      // 防第 1 把被截止或切換模式後誤將舊點擊送進新把／新模式！
+      if (roundSeq !== tappedSeq || mode !== tappedMode) {
+        await window.PartyApp.refreshAll();
+        return;
+      }
       if (curTimes[ctx.me.id] !== undefined) return;
       const tKey = `qd_time_${mode}_${roundSeq}`;
 
@@ -2820,36 +3556,58 @@
           });
         }
       });
-      await window.PartyDB.upsert("theme_responses", rowsToUpsert, { ignoreDuplicates: true });
+      try {
+        await window.PartyDB.upsert("theme_responses", rowsToUpsert, { ignoreDuplicates: true });
 
-      const freshResps = await window.PartyDB.select(
-        "theme_responses",
-        `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(tKey)}`,
-        { forceNetwork: true }
-      );
-      const mergedTimes = { ...(gs.times || {}) };
-      (freshResps || []).forEach((r) => {
-        if (r.payload && r.payload.ms !== undefined) mergedTimes[r.player_id] = Number(r.payload.ms);
-      });
+        const [freshResps, freshTblRows] = await Promise.all([
+          window.PartyDB.select(
+            "theme_responses",
+            `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(tKey)}`,
+            { forceNetwork: true }
+          ),
+          window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+            forceNetwork: true,
+          }).catch(() => null),
+        ]);
+        const latestTable = (freshTblRows && freshTblRows[0]) || table;
+        if (
+          !latestTable ||
+          latestTable.status !== "playing" ||
+          (latestTable.game_state?.roundSeq || 1) !== roundSeq ||
+          (latestTable.game_state?.mode || "draw") !== "draw"
+        ) {
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        const mergedTimes = { ...((latestTable.game_state && latestTable.game_state.times) || {}) };
+        (freshResps || []).forEach((r) => {
+          if (r.payload && r.payload.ms !== undefined) mergedTimes[r.player_id] = Number(r.payload.ms);
+        });
 
-      const activeParts = (table.participants || []).filter((p) => !p.forfeited);
-      const allTapped = activeParts.every((p) => mergedTimes[p.id] !== undefined);
-      if (allTapped) {
-        await this.resolveAndFinishQd(table, "draw", mergedTimes, ctx);
-      } else {
-        await window.PartyApp.refreshAll();
+        const activeParts = (latestTable.participants || []).filter((p) => !p.forfeited);
+        const allTapped = activeParts.length > 0 && activeParts.every((p) => mergedTimes[p.id] !== undefined);
+        if (allTapped) {
+          await this.resolveAndFinishQd(latestTable, "draw", mergedTimes, ctx, roundSeq);
+        } else {
+          await window.PartyApp.refreshAll();
+        }
+      } catch (_) {
+        window.PartyApp.toast("⚠️ 網路不穩，成績上傳失敗，請重新嘗試！");
+        window.PartyApp.render();
       }
     },
 
-    async resolveAndFinishQd(table, mode, mergedTimes, ctx) {
+    async resolveAndFinishQd(table, mode, mergedTimes, ctx, expectedSeq = null) {
       return window.PartyDB.withLock(`qd_res_${table.id}`, async () => {
         let matchWinnerIds = null;
         const tx = await window.PartyDB.transactRow("tables", table.id, (cur) => {
+          matchWinnerIds = null;
           if (!cur || cur.status !== "playing") return undefined;
           const gs = { ...(cur.game_state || {}) };
           const curSeq = gs.roundSeq || 1;
-          const expectSeq = (table.game_state && table.game_state.roundSeq) || 1;
-          if (curSeq !== expectSeq) return undefined;
+          const expectSeq = expectedSeq ?? ((table.game_state && table.game_state.roundSeq) || 1);
+          if (curSeq !== expectSeq || (gs.mode || "draw") !== mode) return undefined;
+          if (Object.values(gs.wins || {}).some((w) => Number(w) >= 2)) return undefined;
 
           const parts = (cur.participants || []).filter((p) => !p.forfeited);
           const pName = (pid) => parts.find((p) => p.id === pid)?.name || pid;
@@ -2859,18 +3617,15 @@
           let msg = "";
 
           if (mode === "draw") {
+            if (!parts.some((p) => mergedTimes[p.id] !== undefined)) return undefined;
             const valid = parts.filter(
               (p) => mergedTimes[p.id] !== undefined && mergedTimes[p.id] >= 0
             );
             if (valid.length === 0) {
-              const notFalse = parts.filter((p) => mergedTimes[p.id] === undefined);
-              if (notFalse.length === 1) {
-                roundWinnerId = notFalse[0].id;
-                wins[roundWinnerId] = (wins[roundWinnerId] || 0) + 1;
-                msg = `${pName(roundWinnerId)} 對手偷跑，拿下第 ${curSeq} 把（${wins[roundWinnerId]}/2勝）！`;
-              } else {
-                msg = `第 ${curSeq} 把全員偷跑犯規！無人拿分，重開下一把！`;
-              }
+              const hasUnresponded = parts.some((p) => mergedTimes[p.id] === undefined);
+              msg = hasUnresponded
+                ? `第 ${curSeq} 把已鎖定者皆偷跑犯規！無人拿分，重開下一把！`
+                : `第 ${curSeq} 把全員偷跑犯規！無人拿分，重開下一把！`;
             } else {
               valid.sort((a, b) => mergedTimes[a.id] - mergedTimes[b.id]);
               if (valid.length >= 2 && mergedTimes[valid[0].id] === mergedTimes[valid[1].id]) {
@@ -2916,6 +3671,10 @@
           if (roundWinnerId && (wins[roundWinnerId] || 0) >= 2) {
             gs.times = mergedTimes;
             matchWinnerIds = [roundWinnerId];
+            cur.status = "settling";
+            cur.winner_ids = matchWinnerIds;
+            cur.proposed_winners = null;
+            cur.confirmed_by = [];
           } else {
             gs.roundSeq = curSeq + 1;
             gs.times = {};
@@ -2940,12 +3699,34 @@
     },
 
     startBlind10(tableId) {
-      this.blindStopwatchStart[tableId] = performance.now();
+      const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
+      const table = (ctx.tables || []).find((t) => t.id === tableId);
+      if (!table || table.status !== "playing") return;
+      if (((table.game_state && table.game_state.mode) || "draw") !== "blind10") return;
+      const roundSeq = (table.game_state && table.game_state.roundSeq) || 1;
+      const entry = { mode: "blind10", roundSeq, startedAt: performance.now() };
+      this.blindStopwatchStart[tableId] = entry;
       window.PartyApp.render();
       const tick = () => {
-        const start = this.blindStopwatchStart[tableId];
-        if (!start) return;
-        const elapsed = performance.now() - start;
+        const curEntry = this.blindStopwatchStart[tableId];
+        if (!curEntry || curEntry !== entry) return;
+        const overlay = document.getElementById("game-room-overlay");
+        const liveCtx = window.PartyApp.getContext();
+        const liveTbl = (liveCtx.tables || []).find((t) => t.id === tableId);
+        if (
+          !overlay ||
+          overlay.classList.contains("hidden") ||
+          !liveTbl ||
+          liveTbl.status !== "playing" ||
+          ((liveTbl.game_state && liveTbl.game_state.mode) || "draw") !== "blind10" ||
+          ((liveTbl.game_state && liveTbl.game_state.roundSeq) || 1) !== entry.roundSeq ||
+          !this.isPartySceneOpen(liveCtx)
+        ) {
+          delete this.blindStopwatchStart[tableId];
+          return;
+        }
+        const elapsed = performance.now() - entry.startedAt;
         const el = document.getElementById(`blind10-display-${tableId}`);
         if (el) {
           el.textContent =
@@ -2957,13 +3738,19 @@
     },
 
     async stopBlind10(tableId) {
-      const start = this.blindStopwatchStart[tableId];
-      if (!start) return;
-      const elapsedMs = Math.round(performance.now() - start);
+      const entry = this.blindStopwatchStart[tableId];
+      if (!entry || !entry.startedAt) return;
+      const rawElapsed = performance.now() - entry.startedAt;
+      // 400ms 防連點保護：避免狂按兩下「啟動 10.000s 計時」直接原地誤觸鎖定在 0.08s
+      if (rawElapsed < 400) return;
+      const elapsedMs = Math.round(rawElapsed);
+      const startedSeq = entry.roundSeq;
+      const startedMode = entry.mode || "blind10";
       delete this.blindStopwatchStart[tableId];
       window.PartyFX.haptic("heavy");
 
       const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
       const table = (ctx.tables || []).find((t) => t.id === tableId);
       if (!table || table.status !== "playing") return;
       const gs = { ...(table.game_state || {}) };
@@ -2972,6 +3759,10 @@
         gs,
         ctx.themeResponses
       );
+      if (roundSeq !== startedSeq || mode !== startedMode) {
+        await window.PartyApp.refreshAll();
+        return;
+      }
       const tKey = `qd_time_${mode}_${roundSeq}`;
 
       const rowsToUpsert = [
@@ -2994,45 +3785,97 @@
           });
         }
       });
-      await window.PartyDB.upsert("theme_responses", rowsToUpsert, { ignoreDuplicates: true });
+      try {
+        await window.PartyDB.upsert("theme_responses", rowsToUpsert, { ignoreDuplicates: true });
 
+        const [freshResps, freshTblRows] = await Promise.all([
+          window.PartyDB.select(
+            "theme_responses",
+            `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(tKey)}`,
+            { forceNetwork: true }
+          ),
+          window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+            forceNetwork: true,
+          }).catch(() => null),
+        ]);
+        const latestTable = (freshTblRows && freshTblRows[0]) || table;
+        if (
+          !latestTable ||
+          latestTable.status !== "playing" ||
+          (latestTable.game_state?.roundSeq || 1) !== roundSeq ||
+          (latestTable.game_state?.mode || "draw") !== "blind10"
+        ) {
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        const mergedTimes = { ...((latestTable.game_state && latestTable.game_state.times) || {}) };
+        (freshResps || []).forEach((r) => {
+          if (r.payload && r.payload.ms !== undefined) mergedTimes[r.player_id] = Number(r.payload.ms);
+        });
+
+        const activeParts = (latestTable.participants || []).filter((p) => !p.forfeited);
+        const allDone = activeParts.length > 0 && activeParts.every((p) => mergedTimes[p.id] !== undefined);
+        if (allDone) {
+          await this.resolveAndFinishQd(latestTable, "blind10", mergedTimes, ctx, roundSeq);
+        } else {
+          await window.PartyApp.refreshAll();
+        }
+      } catch (_) {
+        window.PartyApp.toast("⚠️ 網路不穩，成績上傳失敗，請重新嘗試！");
+        window.PartyApp.render();
+      }
+    },
+
+    confirmQdForceSettle(tableId) {
+      const ctx = window.PartyApp.getContext();
+      const tbl = (ctx.tables || []).find((t) => t.id === tableId);
+      const expectedSeq = tbl?.game_state?.roundSeq || 1;
+      window.PartyApp.confirmModal(
+        "🏁 提前截止本把計分？",
+        `確定有選手離席、要直接以目前已鎖定成績結算第 ${expectedSeq} 把嗎？`,
+        "🏁 確定提前結算",
+        () => this.qdForceSettle(tableId, expectedSeq),
+        false
+      );
+    },
+
+    async qdForceSettle(tableId, expectedSeq = null) {
+      const ctx = window.PartyApp.getContext();
+      if (!this.ensurePartySceneAllowed(ctx)) return;
+      const freshTblRows = await window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+        forceNetwork: true,
+      }).catch(() => null);
+      const table = (freshTblRows && freshTblRows[0]) || (ctx.tables || []).find((t) => t.id === tableId);
+      if (!table || table.status !== "playing") return;
+      const gs = table.game_state || {};
+      const mode = gs.mode || "draw";
+      const roundSeq = gs.roundSeq || 1;
+      if (expectedSeq != null && roundSeq !== expectedSeq) {
+        await window.PartyApp.refreshAll();
+        return;
+      }
+      const tKey = `qd_time_${mode}_${roundSeq}`;
       const freshResps = await window.PartyDB.select(
         "theme_responses",
         `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(tKey)}`,
         { forceNetwork: true }
+      ).catch(() =>
+        (ctx.themeResponses || []).filter((r) => r.session_id === tableId && r.step_key === tKey)
       );
-      const mergedTimes = { ...(gs.times || {}) };
+      const times = { ...(gs.times || {}) };
       (freshResps || []).forEach((r) => {
-        if (r.payload && r.payload.ms !== undefined) mergedTimes[r.player_id] = Number(r.payload.ms);
+        if (r.session_id === tableId && r.step_key === tKey && r.payload && r.payload.ms !== undefined) {
+          times[r.player_id] = Number(r.payload.ms);
+        }
       });
-
-      const allDone = (table.participants || [])
-        .filter((p) => !p.forfeited)
-        .every((p) => mergedTimes[p.id] !== undefined);
-      if (allDone) {
-        await this.resolveAndFinishQd(table, "blind10", mergedTimes, ctx);
-      } else {
-        await window.PartyApp.refreshAll();
-      }
-    },
-
-    async qdForceSettle(tableId) {
-      const ctx = window.PartyApp.getContext();
-      const table = (ctx.tables || []).find((t) => t.id === tableId);
-      if (!table || table.status !== "playing") return;
-      const { mode, times } = this.getMergedQdState(
-        table,
-        table.game_state || {},
-        ctx.themeResponses
-      );
-      await this.resolveAndFinishQd(table, mode, times, ctx);
+      await this.resolveAndFinishQd(table, mode, times, ctx, roundSeq);
     },
 
     // --- 終極密碼（一爆即結束 + CAS 交易鎖 + 防焦點鎖畫面！） ---
     async submitBombGuess(tableId) {
       return window.PartyDB.withLock(`bomb_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
-        if (!ctx.me) return;
+        if (!ctx.me || !this.ensurePartySceneAllowed(ctx)) return;
         const inp = document.getElementById(`bomb-val-${tableId}`);
         const rawVal = inp ? inp.value : "";
         if (inp) {
@@ -3050,7 +3893,10 @@
         let exploded = false;
 
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status !== "playing") return undefined;
+          errMsg = "";
+          boomWinners = null;
+          exploded = false;
+          if (!cur || cur.status !== "playing" || cur.game_state?.loserId) return undefined;
           const gs = { ...(cur.game_state || {}) };
           const alive = (
             gs.aliveIds ||
@@ -3089,6 +3935,10 @@
               .map((id) => (cur.participants || []).find((p) => p.id === id)?.name || id)
               .join("、")}`;
             boomWinners = survivors.length ? survivors : ["__pvp_tie__"];
+            cur.status = "settling";
+            cur.winner_ids = boomWinners;
+            cur.proposed_winners = null;
+            cur.confirmed_by = [];
             cur.game_state = gs;
             return cur;
           }
@@ -3114,6 +3964,10 @@
               gs.lastBoom = { id: botId, seq: Date.now(), val: botVal };
               gs.lastLog = `💥 ${botName} 踩中炸彈 ${botVal} 引爆！`;
               boomWinners = survivors.length ? survivors : ["__pvp_tie__"];
+              cur.status = "settling";
+              cur.winner_ids = boomWinners;
+              cur.proposed_winners = null;
+              cur.confirmed_by = [];
               cur.game_state = gs;
               return cur;
             }
@@ -3148,6 +4002,7 @@
     async playRps(tableId, move) {
       return window.PartyDB.withLock(`rps_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!ctx?.me || !this.ensurePartySceneAllowed(ctx)) return;
         const table = (ctx.tables || []).find((t) => t.id === tableId);
         if (!table || table.status !== "playing") return;
         const gsInit = table.game_state || {};
@@ -3192,10 +4047,13 @@
         if (p1 && p2 && moves[p1.id] && moves[p2.id]) {
           let finishWin = null;
           const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+            finishWin = null;
             if (!cur || cur.status !== "playing") return undefined;
+            if ((cur.participants || []).some((p) => p.forfeited)) return undefined;
             const gs = { ...(cur.game_state || {}) };
             if ((gs.roundSeq || 1) !== roundSeq) return undefined;
             gs.wins = { ...(gs.wins || {}) };
+            if ((gs.wins[p1.id] || 0) >= 3 || (gs.wins[p2.id] || 0) >= 3) return undefined;
             const rLogs = [...(gs.roundLogs || [])];
             const m1 = moves[p1.id];
             const m2 = moves[p2.id];
@@ -3219,9 +4077,15 @@
             rLogs.push(gs.lastRoundMsg);
             gs.roundLogs = rLogs;
             gs.moves = {};
-            gs.roundSeq = roundSeq + 1;
             if ((gs.wins[p1.id] || 0) >= 3) finishWin = [p1.id];
             else if ((gs.wins[p2.id] || 0) >= 3) finishWin = [p2.id];
+            else gs.roundSeq = roundSeq + 1;
+            if (finishWin) {
+              cur.status = "settling";
+              cur.winner_ids = finishWin;
+              cur.proposed_winners = null;
+              cur.confirmed_by = [];
+            }
             cur.game_state = gs;
             return cur;
           });
@@ -3242,27 +4106,39 @@
     },
 
     async unlockSoulDraft(tableId, qIdx, prevChoice) {
-      const ctx = window.PartyApp.getContext();
-      if (!ctx.me) return;
-      const draftKey = `${tableId}_${qIdx}`;
-      const sKey = `ss_q${qIdx}`;
-      this.localSoulDraft[draftKey] = prevChoice;
-      this.editingSoulKey = draftKey;
-      await window.PartyDB.upsert("theme_responses", [
-        {
-          id: `${tableId}_${sKey}_${ctx.me.id}`,
-          session_id: tableId,
-          step_key: sKey,
-          player_id: ctx.me.id,
-          payload: { unlocked: true },
-        },
-      ]);
-      await window.PartyApp.refreshAll();
+      return window.PartyDB.withLock(`ss_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (!ctx?.me || !this.ensurePartySceneAllowed(ctx)) return;
+        // 先核對最新桌況，避免賽桌剛結算並清完 theme_responses 時又補寫一筆永遠不清的孤兒紀錄
+        const freshRows = await window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+          forceNetwork: true,
+        }).catch(() => null);
+        const latestTbl = (freshRows && freshRows[0]) || (ctx.tables || []).find((t) => t.id === tableId);
+        if (!latestTbl || latestTbl.status !== "playing" || (latestTbl.game_state?.qIdx || 0) !== qIdx) {
+          await window.PartyApp.refreshAll();
+          return;
+        }
+        const draftKey = `${tableId}_${qIdx}`;
+        const sKey = `ss_q${qIdx}`;
+        await window.PartyDB.upsert("theme_responses", [
+          {
+            id: `${tableId}_${sKey}_${ctx.me.id}`,
+            session_id: tableId,
+            step_key: sKey,
+            player_id: ctx.me.id,
+            payload: { unlocked: true },
+          },
+        ]);
+        this.localSoulDraft[draftKey] = prevChoice;
+        this.editingSoulKey = draftKey;
+        await window.PartyApp.refreshAll();
+      });
     },
 
     async answerSoulSync(tableId, explicitChoiceIdx = undefined) {
       return window.PartyDB.withLock(`ss_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx)) return;
         const table = (ctx.tables || []).find((t) => t.id === tableId);
         if (!table || table.status !== "playing") return;
         const gsInit = table.game_state || {};
@@ -3342,6 +4218,9 @@
             gs.lastQResult = { qIdx, hitA, hitB, summaryTxt: pickSummary };
 
             if (qIdx + 1 >= (gs.questions || []).length) {
+              // 推進 qIdx 並標記 completed，避免第 8 題後斷網被重按改答案重複加分！
+              gs.qIdx = qIdx + 1;
+              gs.completed = true;
               badgeCheckSnap = { gs, teamA, teamB, dayKey: cur.day_key || "2026-12-31", isTest: cur.is_test_run };
               if (cParts.length === 2) {
                 finalWinIds = gs.scores.team_A >= 5 ? teamA.map((p) => p.id) : ["__coop_fail__"];
@@ -3353,6 +4232,10 @@
                     ? teamA.map((p) => p.id)
                     : teamB.map((p) => p.id);
               }
+              cur.status = "settling";
+              cur.winner_ids = finalWinIds;
+              cur.proposed_winners = null;
+              cur.confirmed_by = [];
             } else {
               gs.qIdx = qIdx + 1;
             }
@@ -3361,43 +4244,9 @@
           });
 
           delete this.localSoulDraft[draftKey];
-          if (tx.committed && tx.snapshot) {
-            if (badgeCheckSnap && !badgeCheckSnap.isTest) {
-              const { gs, teamA, teamB, dayKey } = badgeCheckSnap;
-              if (teamA.length === 2 && gs.scores.team_A >= 6) {
-                for (const m of teamA) {
-                  if (m.isScoring && !String(m.id).startsWith("bot_")) {
-                    await window.PartyEngine.awardBadgeOnce(
-                      `mile_twins_${m.id}`,
-                      "mile_twins",
-                      m.id,
-                      40,
-                      "靈魂雙胞胎",
-                      `2v2 靈魂默契 8 題命中 ${gs.scores.team_A} 題`,
-                      dayKey
-                    );
-                  }
-                }
-              }
-              if (teamB.length === 2 && gs.scores.team_B >= 6) {
-                for (const m of teamB) {
-                  if (m.isScoring && !String(m.id).startsWith("bot_")) {
-                    await window.PartyEngine.awardBadgeOnce(
-                      `mile_twins_${m.id}`,
-                      "mile_twins",
-                      m.id,
-                      40,
-                      "靈魂雙胞胎",
-                      `2v2 靈魂默契 8 題命中 ${gs.scores.team_B} 題`,
-                      dayKey
-                    );
-                  }
-                }
-              }
-            }
-            if (finalWinIds) {
-              return await this.autoFinishTable(tx.snapshot, finalWinIds, ctx);
-            }
+          if (tx.committed && tx.snapshot && finalWinIds) {
+            // 💞 靈魂雙胞胎 (+40 PT) 統一交由 settlePartyTable 於 seasonStatus 保護內冪等頒發，避免終局結算中偷發分！
+            return await this.autoFinishTable(tx.snapshot, finalWinIds, ctx);
           }
         }
 
@@ -3407,6 +4256,38 @@
     },
 
     // --- ito 數字順風耳 ---
+    async submitItoClue(tableId) {
+      return window.PartyDB.withLock(`ito_clue_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (!ctx?.me) return;
+        const inp = document.getElementById(`ito-clue-inp-${tableId}`);
+        const clueText = String(inp?.value || "").trim();
+        if (!clueText) {
+          window.PartyApp.toast("請輸入你的舉例提示內容！");
+          return;
+        }
+        if (window.PartyApp.containsObjectionableText?.(clueText)) {
+          window.PartyApp.toast("⚠️ 提示內容含不適當字詞，請修改後再送出！");
+          return;
+        }
+        if (inp) {
+          inp.blur();
+          delete inp.dataset.dirty;
+        }
+        await window.PartyDB.transactRow("tables", tableId, (cur) => {
+          if (!cur || cur.status !== "playing") return undefined;
+          const gs = { ...(cur.game_state || {}) };
+          if (gs.revealed) return undefined;
+          gs.clues = { ...(gs.clues || {}), [ctx.me.id]: clueText.slice(0, 40) };
+          cur.game_state = gs;
+          return cur;
+        });
+        window.PartyFX.haptic("medium");
+        window.PartyApp.toast("✍️ 已同步你的提示給全員！");
+        await window.PartyApp.refreshAll();
+      });
+    },
+
     async moveIto(tableId, idx, dir) {
       return window.PartyDB.withLock(`ito_mv_${tableId}`, async () => {
         await window.PartyDB.transactRow("tables", tableId, (cur) => {
@@ -3425,12 +4306,23 @@
       });
     },
 
+    confirmRevealIto(tableId) {
+      window.PartyApp.confirmModal(
+        "🃏 鎖定順序並翻牌開獎？",
+        "請確認大家都已同意目前的【由上小 ➔ 下大】排序。\n按確定後將立即翻出所有人數字並結算本局積分！",
+        "🃏 確定翻牌開獎",
+        () => this.revealIto(tableId),
+        false
+      );
+    },
+
     async revealIto(tableId) {
       return window.PartyDB.withLock(`ito_rev_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx)) return;
         let winIds = null;
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status !== "playing") return undefined;
+          if (!cur || cur.status !== "playing" || cur.game_state?.revealed) return undefined;
           const gs = { ...(cur.game_state || {}), revealed: true };
           const nums = (gs.proposedOrder || []).map((id) => (gs.secretNumbers || {})[id]);
           let sortedOk = true;
@@ -3439,6 +4331,10 @@
           }
           winIds = sortedOk ? (cur.participants || []).map((p) => p.id) : ["__coop_fail__"];
           cur.game_state = gs;
+          cur.status = "settling";
+          cur.winner_ids = winIds;
+          cur.proposed_winners = null;
+          cur.confirmed_by = [];
           return cur;
         });
         if (tx.committed && tx.snapshot && winIds) {
@@ -3450,29 +4346,49 @@
     // --- 8 秒不詞窮（8.0 秒倒數 ＋ 3人以上共識投票 ＋ 平手算輸！） ---
     async startFiveSecTurn(tableId) {
       return window.PartyDB.withLock(`fs_start_${tableId}`, async () => {
+        const ctx = window.PartyApp.getContext();
+        if (!ctx?.me || !this.ensurePartySceneAllowed(ctx)) return;
         // 預留 250ms 雲端推播同步緩衝（搭配 Firebase .sv:timestamp 標準時鐘校準，讓雙方手機從 8.0 秒整齊同步起跑！）
         const targetStartMs = window.PartyDB.serverNowMs + 250;
-        const ctx = window.PartyApp.getContext();
         const localTbl = (ctx?.tables || []).find((t) => t.id === tableId);
-        if (localTbl && localTbl.status === "playing" && !(localTbl.game_state || {}).turnStartedAt) {
-          localTbl.game_state = { ...(localTbl.game_state || {}), turnStartedAt: targetStartMs };
+        const localParts = localTbl?.participants || [];
+        const isLocalActive = localParts.some((p) => p.id === ctx.me.id && !p.forfeited);
+        if (!localTbl || localTbl.status !== "playing" || !isLocalActive) {
+          return;
+        }
+        const prevGs = localTbl.game_state ? { ...localTbl.game_state } : {};
+        if (!prevGs.turnStartedAt) {
+          localTbl.game_state = { ...prevGs, turnStartedAt: targetStartMs };
           window.PartyApp.render();
         }
-        await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status !== "playing") return undefined;
-          const gs = { ...(cur.game_state || {}) };
-          if (gs.turnStartedAt) return undefined;
-          gs.turnStartedAt = targetStartMs;
-          cur.game_state = gs;
-          return cur;
-        });
-        await window.PartyApp.refreshAll();
+        try {
+          const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+            if (!cur || cur.status !== "playing") return undefined;
+            const parts = cur.participants || [];
+            if (!parts.some((p) => p.id === ctx.me.id && !p.forfeited)) return undefined;
+            const gs = { ...(cur.game_state || {}) };
+            if (gs.turnStartedAt) return undefined;
+            gs.turnStartedAt = targetStartMs;
+            cur.game_state = gs;
+            return cur;
+          });
+          if (!tx.committed && localTbl) {
+            localTbl.game_state = prevGs;
+          }
+          await window.PartyApp.refreshAll();
+        } catch (_) {
+          if (localTbl) localTbl.game_state = prevGs;
+          this.stopActiveRoomTimers(tableId);
+          window.PartyApp.render();
+          window.PartyApp.toast("⚠️ 網路不穩，啟動倒數失敗，請再點一次！");
+        }
       });
     },
 
     async voteFiveSec(tableId, turn, passBool) {
       return window.PartyDB.withLock(`fs_vote_${tableId}_${turn}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx)) return;
         const table = (ctx.tables || []).find((t) => t.id === tableId);
         if (!table || table.status !== "playing") return;
         const vStepKey = `fs_t${turn}`;
@@ -3486,17 +4402,27 @@
           },
         ]);
 
-        const freshResps = await window.PartyDB.select(
-          "theme_responses",
-          `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(vStepKey)}`,
-          { forceNetwork: true }
-        );
+        const [freshResps, freshTblRows] = await Promise.all([
+          window.PartyDB.select(
+            "theme_responses",
+            `session_id=eq.${encodeURIComponent(tableId)}&step_key=eq.${encodeURIComponent(vStepKey)}`,
+            { forceNetwork: true }
+          ),
+          window.PartyDB.select("tables", `id=eq.${encodeURIComponent(tableId)}`, {
+            forceNetwork: true,
+          }).catch(() => null),
+        ]);
+        const latestTable = (freshTblRows && freshTblRows[0]) || table;
+        if (!latestTable || latestTable.status !== "playing") {
+          await window.PartyApp.refreshAll();
+          return;
+        }
         const voteMap = {};
         (freshResps || []).forEach((r) => {
           if (r.payload?.pass !== undefined) voteMap[r.player_id] = Boolean(r.payload.pass);
         });
 
-        const parts = table.participants || [];
+        const parts = latestTable.participants || [];
         const activeParts = parts.filter((p) => !p.forfeited);
         const curPlayer = parts[turn % parts.length];
         const humanOpponents = activeParts.filter(
@@ -3524,12 +4450,20 @@
       });
     },
 
-    async judgeFiveSec(tableId, passed, expectedTurn = null, voteTxt = "") {
+    async judgeFiveSec(tableId, passed, expectedTurn = null, voteTxt = "", opts = {}) {
       return window.PartyDB.withLock(`fs_jdg_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (
+          ctx?.globalCfg?.seasonStatus === "settled" ||
+          ctx?.globalCfg?.seasonStatus === "settling"
+        ) {
+          return;
+        }
+        if (!opts?.bypassSceneCheck && !this.ensurePartySceneAllowed(ctx)) return;
         let finishWinners = null;
 
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+          finishWinners = null;
           if (!cur || cur.status !== "playing") return undefined;
           const gs = { ...(cur.game_state || {}) };
           const curTurn = gs.turn || 0;
@@ -3589,8 +4523,16 @@
               best > 0
                 ? activeParts.filter((p) => (gs.scores[p.id] || 0) === best).map((p) => p.id)
                 : [];
-            // h (A2): 3 輪結束若最高總分並列第一（或全員 0 分），判定平手退還參賽門票！
-            finishWinners = topPlayers.length === 1 ? topPlayers : ["__pvp_tie__"];
+            // 若多人並列最高分且未涵蓋全員（例 3 人局 3:3:0），並列者共同獲勝分池、低分者領完賽 +5 PT；
+            // 僅全員同分或全員 0 分時才判平手 __pvp_tie__！
+            finishWinners =
+              topPlayers.length >= 1 && topPlayers.length < activeParts.length
+                ? topPlayers
+                : ["__pvp_tie__"];
+            cur.status = "settling";
+            cur.winner_ids = finishWinners;
+            cur.proposed_winners = null;
+            cur.confirmed_by = [];
           }
 
           cur.game_state = gs;
@@ -3613,14 +4555,20 @@
     async proposeWinner(tableId, winnerIds) {
       return window.PartyDB.withLock(`propose_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!this.ensurePartySceneAllowed(ctx)) return;
         const table = (ctx.tables || []).find((t) => t.id === tableId);
         if (table && (table.participants || []).some((p) => String(p.id).startsWith("bot_"))) {
           return await this.autoFinishTable(table, winnerIds, ctx);
         }
         await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status === "finished" || cur.status === "cancelled") return undefined;
+          if (!cur || cur.status === "finished" || cur.status === "cancelled" || this.isPhase2Settling(cur)) {
+            return undefined;
+          }
+          const activeIds = new Set((cur.participants || []).filter((p) => !p.forfeited).map((p) => p.id));
+          const cleanWinners = (winnerIds || []).filter((id) => activeIds.has(id) || id === "__coop_fail__" || id === "__pvp_tie__");
+          if (!cleanWinners.length) return undefined;
           cur.status = "settling";
-          cur.proposed_winners = winnerIds;
+          cur.proposed_winners = cleanWinners;
           cur.confirmed_by = [ctx.me.id];
           return cur;
         });
@@ -3631,7 +4579,14 @@
     async resetProposal(tableId) {
       return window.PartyDB.withLock(`reset_prop_${tableId}`, async () => {
         await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status !== "settling") return undefined;
+          if (
+            !cur ||
+            cur.status !== "settling" ||
+            cur.reward_locked ||
+            (Array.isArray(cur.winner_ids) && cur.winner_ids.length > 0)
+          ) {
+            return undefined;
+          }
           cur.status = "playing";
           cur.proposed_winners = null;
           cur.confirmed_by = [];
@@ -3644,31 +4599,65 @@
     async confirmWinner(tableId) {
       return window.PartyDB.withLock(`confirm_win_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
+        if (!ctx?.me || !this.ensurePartySceneAllowed(ctx)) return;
         let readyToSettle = false;
+        let blockedByWinnerRule = false;
         const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || cur.status === "finished" || !cur.proposed_winners) return undefined;
+          readyToSettle = false;
+          blockedByWinnerRule = false;
+          if (!cur || cur.status === "finished" || cur.reward_locked || !cur.proposed_winners) return undefined;
+          const activeParts = (cur.participants || []).filter((p) => !p.forfeited);
+          if (!activeParts.some((p) => p.id === ctx.me.id)) return undefined;
+          const propSet = new Set(cur.proposed_winners || []);
+          const isTieOrFail =
+            propSet.has("__pvp_tie__") ||
+            propSet.has("__coop_fail__") ||
+            (activeParts.length >= 2 && activeParts.every((p) => propSet.has(p.id)));
+          const activeNonWinners = activeParts.filter((p) => !propSet.has(p.id));
           const confirmed = new Set(cur.confirmed_by || []);
+          const loserAlreadyConfirmed = activeNonWinners.some((p) => confirmed.has(p.id));
+          if (!isTieOrFail && activeNonWinners.length > 0 && !loserAlreadyConfirmed && propSet.has(ctx.me.id)) {
+            blockedByWinnerRule = true;
+            return undefined;
+          }
           confirmed.add(ctx.me.id);
           cur.confirmed_by = [...confirmed];
-          readyToSettle = confirmed.size >= 2 || (cur.participants || []).length <= 1;
+          const hasLoserConfirm =
+            isTieOrFail ||
+            activeNonWinners.length === 0 ||
+            activeNonWinners.some((p) => confirmed.has(p.id));
+          readyToSettle = (confirmed.size >= 2 && hasLoserConfirm) || activeParts.length <= 1;
+          if (readyToSettle) {
+            cur.winner_ids = [...cur.proposed_winners];
+            cur.proposed_winners = null;
+          }
           return cur;
         });
+        if (blockedByWinnerRule) {
+          window.PartyApp.toast("⚠️ 並列贏家不可互相確認，須由未入選之對手按下確認！");
+          return;
+        }
         if (!tx.committed || !tx.snapshot) return;
         if (readyToSettle) {
-          await this.autoFinishTable(tx.snapshot, tx.snapshot.proposed_winners, ctx);
+          await this.autoFinishTable(
+            tx.snapshot,
+            tx.snapshot.winner_ids || tx.snapshot.proposed_winners,
+            ctx
+          );
         } else {
           await window.PartyApp.refreshAll();
         }
       });
     },
 
-    async autoFinishTable(table, winnerIds, ctx) {
+    async autoFinishTable(table, winnerIds, ctx, opts = null) {
       window.PartyFX.playTone("win");
       await window.PartyEngine.settlePartyTable(
         table,
         winnerIds,
         ctx.cheers,
-        ctx.globalCfg
+        ctx.globalCfg,
+        opts
       );
       await window.PartyApp.refreshAll();
     },
@@ -3682,10 +4671,14 @@
       const isCoop =
         table.game_type === "ito_numbers" ||
         (table.game_type === "soul_sync_2v2" && (table.participants || []).length <= 2);
+      const isSoul4p =
+        table.game_type === "soul_sync_2v2" && (table.participants || []).length > 2;
       const msg = table.is_test_run
         ? "確定要結束這場免費練習局嗎？（0 分，不影響積分）"
         : isCoop
         ? "這是合作局，你棄權後本局將直接判定「挑戰失敗」結束。\n確定要棄權嗎？"
+        : isSoul4p
+        ? "這是 2v2 雙組對抗，你棄權後本局將直接結束並判對方組別獲勝（棄權者不領完賽分）。\n確定要棄權認輸嗎？"
         : activeCnt <= 2
         ? "棄權後將直接判對手獲勝領取本局榮譽積分（棄權者不領完賽分）。\n確定要棄權認輸嗎？"
         : "棄權後你會立即離開本局（不領完賽分，由場上其他選手繼續競賽）。\n確定要棄權認輸嗎？";
@@ -3694,16 +4687,21 @@
 
     async forfeitTable(tableId) {
       const initCtx = window.PartyApp.getContext();
-      if (!initCtx?.me) return;
+      if (!initCtx?.me || !this.ensurePartySceneAllowed(initCtx)) return;
       const myId = initCtx.me.id;
 
-      // ⚡ 樂觀即時退房（0 延遲秒關遊戲視窗，不讓玩家乾等雲端多次來回！）
+      // ⚡ 樂觀即時退房（0 延遲秒關遊戲視窗，同時備份以利網路失敗時完整回滾！）
+      const prevActiveRoomId = this.activeRoomTableId;
+      const localTbl = (initCtx.tables || []).find((t) => t.id === tableId);
+      const prevLocalParts =
+        localTbl && Array.isArray(localTbl.participants)
+          ? localTbl.participants.map((p) => ({ ...p }))
+          : null;
       if (this.activeRoomTableId === tableId) this.activeRoomTableId = null;
+      this.forfeitedTableIds.add(tableId);
       this.minimizedRoomIds.add(tableId);
       this.dismissedFinishedIds.add(tableId);
-      this.clearLocalDraw(tableId);
-      delete this.blindStopwatchStart[tableId];
-      const localTbl = (initCtx.tables || []).find((t) => t.id === tableId);
+      this.stopActiveRoomTimers(tableId);
       if (localTbl && Array.isArray(localTbl.participants)) {
         localTbl.participants = localTbl.participants.map((p) =>
           p.id === myId ? { ...p, forfeited: true } : p
@@ -3717,41 +4715,128 @@
       return window.PartyDB.withLock(`forfeit_${tableId}`, async () => {
         const ctx = window.PartyApp.getContext();
         if (!ctx.me) return;
-        let finishWinners = null;
+        try {
+          const res = await this.forfeitOrRemovePlayerFromTable(tableId, myId, ctx.me.name, ctx, {
+            reasonLog: `🏳️ ${ctx.me.name} 棄權離場`,
+            skipRefresh: false,
+          });
+          if (!res?.committed) {
+            this.forfeitedTableIds.delete(tableId);
+            if (res?.status !== "finished" && res?.status !== "cancelled") {
+              this.minimizedRoomIds.delete(tableId);
+              this.dismissedFinishedIds.delete(tableId);
+              if (localTbl && prevLocalParts) localTbl.participants = prevLocalParts;
+              if (prevActiveRoomId === tableId) this.activeRoomTableId = tableId;
+              window.PartyApp.toast("ℹ️ 本局已進入結算或結束，無法再棄權囉！");
+            }
+            window.PartyApp.render();
+          }
+        } catch (_) {
+          // 斷網送出失敗：完整回滾樂觀狀態，避免本地以為已棄權開新桌、雲端卻仍卡在舊桌！
+          this.forfeitedTableIds.delete(tableId);
+          this.minimizedRoomIds.delete(tableId);
+          this.dismissedFinishedIds.delete(tableId);
+          if (localTbl && prevLocalParts) localTbl.participants = prevLocalParts;
+          if (prevActiveRoomId === tableId) this.activeRoomTableId = tableId;
+          window.PartyApp.toast("⚠️ 網路不穩，棄權未能送出，請重新嘗試！");
+          window.PartyApp.render();
+        }
+      });
+    },
 
-        const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
-          if (!cur || (cur.status !== "playing" && cur.status !== "settling")) return undefined;
-          const parts = (cur.participants || []).map((p) =>
-            p.id === myId ? { ...p, forfeited: true } : p
-          );
-          if (!parts.some((p) => p.id === myId)) return undefined;
-          cur.participants = parts;
-          const remaining = parts.filter((p) => !p.forfeited);
-          const gs = { ...(cur.game_state || {}) };
-          gs.lastLog = `🏳️ ${ctx.me.name} 棄權離場`;
+    /**
+     * 共用於「玩家主動棄權」與「GM 刪除進行中玩家帳號」的統一原子退場＋自動收尾／推進器：
+     * 完整處理 7 款遊戲（含 quick_draw theme_responses 聯網開牌、five_seconds 共識票、number_bomb AI 接手、移交房主）。
+     */
+    async forfeitOrRemovePlayerFromTable(tableId, targetId, targetName, ctx, opts = {}) {
+      if (
+        ctx?.globalCfg?.seasonStatus === "settled" ||
+        ctx?.globalCfg?.seasonStatus === "settling"
+      ) {
+        return { committed: false, status: "season_settled" };
+      }
+      let finishWinners = null;
+      let fsCheckConsensusTurn = null;
+      const tx = await window.PartyDB.transactRow("tables", tableId, (cur) => {
+        finishWinners = null;
+        fsCheckConsensusTurn = null;
+        if (!cur || (cur.status !== "playing" && cur.status !== "settling") || this.isPhase2Settling(cur)) {
+          return undefined;
+        }
+        const targetEntry = (cur.participants || []).find((p) => p.id === targetId);
+        // 若該玩家先前早已棄權，直接中止交易不重複覆寫日誌或把 3+ 人電玩局進行中的提報清回 playing！
+        if (!targetEntry || targetEntry.forfeited) return undefined;
+        const parts = (cur.participants || []).map((p) =>
+          p.id === targetId ? { ...p, forfeited: true } : p
+        );
+        cur.participants = parts;
+        const remaining = parts.filter((p) => !p.forfeited);
+        const wasHost = cur.host_id === targetId;
+        if (wasHost) cur.host_forfeited = true;
+        const gs = { ...(cur.game_state || {}) };
+        if (opts.reasonLog) gs.lastLog = opts.reasonLog;
 
-          const isCoop =
-            cur.game_type === "ito_numbers" ||
-            (cur.game_type === "soul_sync_2v2" && parts.length <= 2);
-          if (isCoop) {
-            finishWinners = ["__coop_fail__"];
-          } else if (cur.game_type === "soul_sync_2v2") {
-            const myTeam = parts.find((p) => p.id === myId)?.team;
-            finishWinners = parts.filter((p) => p.team && p.team !== myTeam).map((p) => p.id);
-          } else if (remaining.length <= 1) {
-            finishWinners = remaining.length === 1 ? [remaining[0].id] : ["__pvp_tie__"];
-          } else if (cur.game_type === "number_bomb") {
-            const alive = (gs.aliveIds || []).filter((id) => id !== myId);
-            const curTurnId = (gs.aliveIds || [])[gs.turnIdx || 0];
-            gs.aliveIds = alive;
-            let nextIdx = alive.indexOf(curTurnId);
-            if (nextIdx < 0) nextIdx = (gs.turnIdx || 0) % Math.max(1, alive.length);
-            gs.turnIdx = nextIdx;
-            if (alive.length <= 1) finishWinners = alive.length ? alive : ["__pvp_tie__"];
-          } else if (cur.game_type === "five_seconds") {
-            const total = parts.length * 3;
-            let turn = gs.turn || 0;
-            while (turn < total && parts[turn % parts.length].forfeited) turn += 1;
+        const isCoop =
+          cur.game_type === "ito_numbers" ||
+          (cur.game_type === "soul_sync_2v2" && parts.length <= 2);
+        if (isCoop) {
+          finishWinners = ["__coop_fail__"];
+        } else if (cur.game_type === "soul_sync_2v2") {
+          const myTeam = parts.find((p) => p.id === targetId)?.team;
+          finishWinners = parts.filter((p) => p.team && p.team !== myTeam).map((p) => p.id);
+        } else if (remaining.length <= 1) {
+          finishWinners = remaining.length === 1 ? [remaining[0].id] : ["__pvp_tie__"];
+        } else if (cur.game_type === "number_bomb") {
+          const alive = (gs.aliveIds || []).filter((id) => id !== targetId);
+          const curTurnId = (gs.aliveIds || [])[gs.turnIdx || 0];
+          gs.aliveIds = alive;
+          let nextIdx = alive.indexOf(curTurnId);
+          if (nextIdx < 0) nextIdx = (gs.turnIdx || 0) % Math.max(1, alive.length);
+          gs.turnIdx = nextIdx;
+          if (alive.length <= 1) {
+            finishWinners = alive.length ? alive : ["__pvp_tie__"];
+          } else {
+            // 若 3 人測試局退場後輪到 AI 陪練員，自動執行 AI 喊數防卡房死鎖！
+            const secret =
+              gs.secretMask !== undefined && gs.salt !== undefined
+                ? gs.secretMask ^ gs.salt
+                : gs.secret;
+            gs.low = gs.low ?? 0;
+            gs.high = gs.high ?? 100;
+            gs.guessLogs = [...(gs.guessLogs || [])];
+            while (alive.length > 1 && String(alive[gs.turnIdx]).startsWith("bot_")) {
+              const botId = alive[gs.turnIdx];
+              const botName = parts.find((p) => p.id === botId)?.name || "🤖 AI陪練員";
+              const botVal = window.PartyEngine.cryptoRandomInt(gs.low + 1, gs.high - 1);
+              gs.guessLogs.push({ id: botId, name: botName, val: botVal, boom: botVal === secret });
+              if (botVal === secret) {
+                const survivors = alive.filter((id) => id !== botId);
+                gs.aliveIds = survivors;
+                gs.loserId = botId;
+                gs.secretRevealed = secret;
+                gs.lastBoom = { id: botId, seq: Date.now(), val: botVal };
+                gs.lastLog = `💥 ${botName} 踩中炸彈 ${botVal} 引爆！`;
+                finishWinners = survivors.length ? survivors : ["__pvp_tie__"];
+                break;
+              }
+              if (botVal < secret) gs.low = botVal;
+              else gs.high = botVal;
+              gs.lastLog = `${botName} 喊了 ${botVal}，安全範圍縮小為 ${gs.low} ～ ${gs.high}`;
+              gs.turnIdx = (gs.turnIdx + 1) % alive.length;
+            }
+          }
+        } else if (cur.game_type === "five_seconds") {
+          const total = parts.length * 3;
+          let turn = gs.turn || 0;
+          const curChallenger = parts[turn % parts.length];
+          if (curChallenger && curChallenger.id === targetId) {
+            while (
+              turn < total &&
+              (parts[turn % parts.length].forfeited ||
+                String(parts[turn % parts.length].id).startsWith("bot_"))
+            ) {
+              turn += 1;
+            }
             gs.turn = turn;
             gs.turnStartedAt = 0;
             if (turn >= total) {
@@ -3760,38 +4845,109 @@
                 best = Math.max(best, (gs.scores || {})[p.id] || 0);
               });
               const top = best > 0 ? remaining.filter((p) => ((gs.scores || {})[p.id] || 0) === best).map((p) => p.id) : [];
-              finishWinners = top.length === 1 ? top : ["__pvp_tie__"];
+              finishWinners = top.length >= 1 && top.length < remaining.length ? top : ["__pvp_tie__"];
             }
+          } else if (gs.turnStartedAt) {
+            fsCheckConsensusTurn = turn;
           }
-          cur.game_state = gs;
-          if (cur.status === "settling") {
+        }
+        cur.game_state = gs;
+        if (finishWinners) {
+          // 原子切進 Phase-2 待結算，徹底消滅棄權瞬間斷網死鎖與對手併發搶按！
+          cur.status = "settling";
+          cur.winner_ids = finishWinners;
+          cur.proposed_winners = null;
+          cur.confirmed_by = [];
+        } else {
+          // 👑 僅在比賽仍繼續時才移交房主權給下一位在場選手（避免房主秒棄權終局卻把破冰先鋒 +25 PT 誤頒給對手！）
+          if (wasHost && remaining.length > 0) {
+            cur.host_id = remaining[0].id;
+            cur.host_name = remaining[0].name;
+          }
+          if (cur.status === "settling" && !cur.reward_locked) {
             cur.status = "playing";
             cur.proposed_winners = null;
             cur.confirmed_by = [];
           }
-          return cur;
-        });
-
-        if (!tx.committed || !tx.snapshot) {
-          await window.PartyApp.refreshAll();
-          return;
         }
-
-        const snap = tx.snapshot;
-        if (!finishWinners && snap.game_type === "quick_draw") {
-          const { times } = this.getMergedQdState(snap, snap.game_state || {}, ctx.themeResponses);
-          const active = (snap.participants || []).filter((p) => !p.forfeited);
-          if (active.length > 0 && active.every((p) => times[p.id] !== undefined)) {
-            await this.resolveAndFinishQd(snap, (snap.game_state || {}).mode || "draw", times, ctx);
-            return;
-          }
-        }
-        if (finishWinners) {
-          await this.autoFinishTable(snap, finishWinners, ctx);
-        } else {
-          await window.PartyApp.refreshAll();
-        }
+        return cur;
       });
+
+      if (!tx.committed || !tx.snapshot) {
+        if (!opts.skipRefresh) await window.PartyApp.refreshAll();
+        return { committed: false, status: tx.snapshot?.status || "" };
+      }
+
+      const snap = tx.snapshot;
+      if (!finishWinners && snap.game_type === "quick_draw") {
+        const gsSnap = snap.game_state || {};
+        const qdMode = gsSnap.mode || "draw";
+        const qdSeq = gsSnap.roundSeq || 1;
+        const tKey = `qd_time_${qdMode}_${qdSeq}`;
+        const freshResps = await window.PartyDB.select(
+          "theme_responses",
+          `session_id=eq.${encodeURIComponent(snap.id)}&step_key=eq.${encodeURIComponent(tKey)}`,
+          { forceNetwork: true }
+        ).catch(() =>
+          (ctx.themeResponses || []).filter((r) => r.session_id === snap.id && r.step_key === tKey)
+        );
+        const mergedTimes = { ...(gsSnap.times || {}) };
+        (freshResps || []).forEach((r) => {
+          if (r.session_id === snap.id && r.step_key === tKey && r.payload && r.payload.ms !== undefined) {
+            mergedTimes[r.player_id] = Number(r.payload.ms);
+          }
+        });
+        const active = (snap.participants || []).filter((p) => !p.forfeited);
+        if (active.length > 0 && active.every((p) => mergedTimes[p.id] !== undefined)) {
+          await this.resolveAndFinishQd(snap, qdMode, mergedTimes, ctx, qdSeq);
+          return { committed: true, status: snap.status };
+        }
+      }
+      if (!finishWinners && snap.game_type === "five_seconds" && fsCheckConsensusTurn !== null) {
+        const vStepKey = `fs_t${fsCheckConsensusTurn}`;
+        const freshVotes = await window.PartyDB.select(
+          "theme_responses",
+          `session_id=eq.${encodeURIComponent(snap.id)}&step_key=eq.${encodeURIComponent(vStepKey)}`,
+          { forceNetwork: true }
+        ).catch(() => []);
+        const voteMap = {};
+        (freshVotes || []).forEach((r) => {
+          if (r.payload?.pass !== undefined) voteMap[r.player_id] = Boolean(r.payload.pass);
+        });
+        const parts = snap.participants || [];
+        const curPlayer = parts[fsCheckConsensusTurn % parts.length];
+        const remainingOpponents = parts.filter(
+          (p) => !p.forfeited && p.id !== curPlayer?.id && !String(p.id).startsWith("bot_")
+        );
+        if (
+          remainingOpponents.length > 0 &&
+          remainingOpponents.every((p) => voteMap[p.id] !== undefined)
+        ) {
+          let passCnt = 0;
+          let failCnt = 0;
+          remainingOpponents.forEach((p) => {
+            if (voteMap[p.id]) passCnt += 1;
+            else failCnt += 1;
+          });
+          const passed = passCnt > failCnt;
+          const voteTxt =
+            remainingOpponents.length >= 2
+              ? passCnt === failCnt
+                ? `共識票 ${passCnt}:${failCnt} 平票算輸`
+                : `共識票 ${passCnt}過關 : ${failCnt}失敗`
+              : "";
+          await this.judgeFiveSec(snap.id, passed, fsCheckConsensusTurn, voteTxt, {
+            bypassSceneCheck: Boolean(opts.bypassSceneCheck),
+          });
+          return { committed: true, status: snap.status };
+        }
+      }
+      if (finishWinners) {
+        await this.autoFinishTable(snap, finishWinners, ctx);
+      } else if (!opts.skipRefresh) {
+        await window.PartyApp.refreshAll();
+      }
+      return { committed: true, status: snap.status };
     },
   };
 

@@ -51,13 +51,14 @@
   }
 
   function toDenseArray(val) {
-    if (Array.isArray(val)) return val.filter((x) => x !== undefined);
+    if (Array.isArray(val)) return val.filter((x) => x !== undefined && x !== null);
     if (val && typeof val === "object") {
       const keys = Object.keys(val);
       if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
         return keys
           .sort((a, b) => Number(a) - Number(b))
-          .map((k) => val[k]);
+          .map((k) => val[k])
+          .filter((x) => x !== undefined && x !== null);
       }
     }
     return [];
@@ -68,6 +69,7 @@
     if (!raw || typeof raw !== "object") return null;
     const row = { ...raw };
     if (table === "players") {
+      if (!row.id || !row.name) return null;
       row.room = row.room ?? "";
       row.bound_device_id = row.bound_device_id ?? "";
       row.thigh_id = row.thigh_id ?? null;
@@ -91,7 +93,7 @@
   }
 
   function prepareRowForFirebase(table, rawRow) {
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(Date.now() + clockOffsetMs).toISOString();
     const r = { ...rawRow };
     if (table === "players") {
       if (!r.joined_at) r.joined_at = nowIso;
@@ -155,7 +157,9 @@
           if (av == null && bv == null) return 0;
           if (av == null) return desc ? 1 : -1;
           if (bv == null) return desc ? -1 : 1;
-          const cmp = String(av).localeCompare(String(bv));
+          const as = String(av);
+          const bs = String(bv);
+          const cmp = as < bs ? -1 : as > bs ? 1 : 0;
           return desc ? -cmp : cmp;
         });
       }
@@ -172,11 +176,32 @@
   let _fbCacheUrl = "";
   let _fbCacheAt = 0;
   let _fbBatchQueue = null;
+  let _fbStreamPrimeWaiters = [];
+  function resolveStreamPrimeWaiters() {
+    if (_fbStreamPrimeWaiters.length === 0) return;
+    const list = _fbStreamPrimeWaiters;
+    _fbStreamPrimeWaiters = [];
+    list.forEach((fn) => {
+      try {
+        fn();
+      } catch (_) {}
+    });
+  }
   // 本機剛寫入、尚未收到伺服器回音的資料列：避免較舊的 SSE 回音把快取暫時倒退成舊值
   const _pendingLocalWrites = new Map();
   const PENDING_TTL_MS = 1800;
   const _activeSubscribers = new Set();
   let _activeSseReconnect = null;
+  let _activeSsePause = null;
+  let _activeSseResume = null;
+  let _isSsePaused = false;
+  let _sseReconnectStartedAt = 0;
+  let _lastNativeLifecycleEpoch = 0;
+  let _nativeResumeDeferTimer = null;
+
+  let _lastResumeSyncAt = 0;
+  let _lastClockSyncAt = 0;
+  let _resumeFallbackTimer = null;
 
   function notifyAllSubscribers(payload) {
     _activeSubscribers.forEach((fn) => {
@@ -235,7 +260,7 @@
         const cur = _pendingLocalWrites.get(pathKey);
         if (cur !== entry) return;
         _pendingLocalWrites.delete(pathKey);
-        fetch(`${fbUrl}/${table}/${fbKey}.json`, { cache: "no-store" })
+        fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`, { cache: "no-store" })
           .then((r) => (r.ok ? r.json() : undefined))
           .then((v) => {
             if (v === undefined || _pendingLocalWrites.has(pathKey)) return;
@@ -325,6 +350,21 @@
   function applyFirebaseSseEvent(fbUrl, eventType, rawPath, data) {
     const cleanPath = String(rawPath || "/").replace(/^\/+|\/+$/g, "");
     if (!cleanPath) {
+      if (eventType === "patch") {
+        // 根目錄 patch（如 resetRehearsal(false)）僅含部分鍵，若快取為空絕不可建出殘缺根快取（避免遺失 config/schedule & question_banks）！
+        if (!_fbRootCache || _fbCacheUrl !== fbUrl) return false;
+        if (data && typeof data === "object") {
+          Object.entries(data).forEach(([t, v]) => {
+            if (t.includes("/")) {
+              applyFirebaseSseEvent(fbUrl, "put", `/${t}`, v);
+            } else {
+              applyTableObject(t, v && typeof v === "object" ? v : {}, false);
+            }
+          });
+        }
+        _fbCacheAt = Date.now();
+        return true;
+      }
       if (!_fbRootCache || _fbCacheUrl !== fbUrl) {
         _fbRootCache = {};
         _fbCacheUrl = fbUrl;
@@ -335,8 +375,6 @@
           if (!(t in root)) applyTableObject(t, {}, false);
         });
         Object.entries(root).forEach(([t, v]) => applyTableObject(t, v && typeof v === "object" ? v : {}, false));
-      } else if (eventType === "patch" && data && typeof data === "object") {
-        Object.entries(data).forEach(([t, v]) => applyTableObject(t, v && typeof v === "object" ? v : {}, false));
       }
       _fbCacheAt = Date.now();
       return true;
@@ -397,6 +435,64 @@
     return true;
   }
 
+  // 對應 mobile/firebase_rules.json 的 .indexOn 欄位白名單（forceNetwork 查詢直接走伺服器索引，省去整表下載 10GB 流量）
+  const FB_INDEXED_COLS = {
+    theme_responses: ["session_id", "player_id"],
+    cheers: ["table_id", "supporter_id"],
+    claims: ["applicant_id", "status"],
+    claim_approvals: ["claim_id", "approver_id"],
+    ledger: ["player_id", "day_key"],
+    tables: ["status"],
+    missions: ["player_id"],
+    badges_awarded: ["player_id"],
+  };
+  const _fbIndexFallbackTables = new Set();
+
+  function pickFirebaseIndexedFilter(table, query) {
+    const allowed = FB_INDEXED_COLS[table];
+    if (!allowed || !query || _fbIndexFallbackTables.has(table)) return null;
+    const params = new URLSearchParams(query);
+    for (const col of allowed) {
+      const expr = params.get(col);
+      if (expr && expr.startsWith("eq.")) {
+        return { col, val: expr.slice(3) };
+      }
+    }
+    return null;
+  }
+
+  function applyPendingWritesToTable(table, tblObj, idxFilter = null) {
+    if (!_fbRootCache || _pendingLocalWrites.size === 0) return tblObj;
+    const localTbl = _fbRootCache[table] || {};
+    const keys = [..._pendingLocalWrites.keys()];
+    keys.forEach((pathKey) => {
+      const [, t, k] = pathKey.split("/");
+      if (t !== table) return;
+      if (idxFilter) {
+        if (k in tblObj) {
+          if (shouldApplyRowEvent(table, k, tblObj[k])) return;
+          if (k in localTbl) tblObj[k] = localTbl[k];
+          else delete tblObj[k];
+        } else if (
+          k in localTbl &&
+          localTbl[k] &&
+          typeof localTbl[k] === "object" &&
+          String(localTbl[k][idxFilter.col] ?? "") === String(idxFilter.val)
+        ) {
+          if (!shouldApplyRowEvent(table, k, null)) {
+            tblObj[k] = localTbl[k];
+          }
+        }
+        return;
+      }
+      const serverVal = k in tblObj ? tblObj[k] : null;
+      if (shouldApplyRowEvent(table, k, serverVal)) return;
+      if (k in localTbl) tblObj[k] = localTbl[k];
+      else delete tblObj[k];
+    });
+    return tblObj;
+  }
+
   // 同一事件迴圈 (Promise.all) 內的多表查詢：優先秒讀記憶體增量快取，未命中才發單次 GET /.json！
   function fetchFirebaseTableMap(fbUrl, table, forceNetwork = false) {
     if (!forceNetwork && _fbRootCache && _fbCacheUrl === fbUrl) {
@@ -407,6 +503,7 @@
         if (!res.ok) throw new Error(`Firebase GET ${table} failed (${res.status})`);
         const tblObj = (await res.json()) || {};
         if (_fbRootCache && _fbCacheUrl === fbUrl) {
+          applyPendingWritesToTable(table, tblObj);
           _fbRootCache[table] = tblObj;
         }
         return tblObj;
@@ -423,9 +520,11 @@
             if (!res.ok) throw new Error(`Firebase root GET failed (${res.status})`);
             const root = (await res.json()) || {};
             if (_fbRootCache && _fbCacheUrl === fbUrl && _pendingLocalWrites.size > 0) {
-              _pendingLocalWrites.forEach((_, pathKey) => {
+              [..._pendingLocalWrites.keys()].forEach((pathKey) => {
                 const [, t, k] = pathKey.split("/");
                 const localTbl = _fbRootCache[t] || {};
+                const serverVal = root[t] && typeof root[t] === "object" && k in root[t] ? root[t][k] : null;
+                if (shouldApplyRowEvent(t, k, serverVal)) return;
                 if (!root[t] || typeof root[t] !== "object") root[t] = {};
                 if (k in localTbl) root[t][k] = localTbl[k];
                 else delete root[t][k];
@@ -441,6 +540,7 @@
             if (!res.ok) throw new Error(`Firebase GET ${onlyTable} failed (${res.status})`);
             const tblObj = (await res.json()) || {};
             if (_fbRootCache && _fbCacheUrl === fbUrl) {
+              applyPendingWritesToTable(onlyTable, tblObj);
               _fbRootCache[onlyTable] = tblObj;
             }
             q.resolvers.forEach(({ resolve }) => resolve(tblObj));
@@ -462,6 +562,25 @@
   const PartyDB = {
     get isFirebase() {
       return Boolean(getFirebaseUrl());
+    },
+
+    async waitForInitialStream(timeoutMs = 1800) {
+      if (!getFirebaseUrl() || urlParams.get("nosse") === "1") return false;
+      if (_fbRootCache && _fbCacheUrl === getFirebaseUrl()) return true;
+      return await new Promise((resolve) => {
+        let done = false;
+        const onPrime = () => finish(true);
+        const finish = (ok) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          const idx = _fbStreamPrimeWaiters.indexOf(onPrime);
+          if (idx >= 0) _fbStreamPrimeWaiters.splice(idx, 1);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        _fbStreamPrimeWaiters.push(onPrime);
+      });
     },
     get isCloud() {
       return Boolean(getFirebaseUrl() || isSupabase);
@@ -539,6 +658,7 @@
             }
           }
           clockOffsetMs = bestOffset;
+          _lastClockSyncAt = Date.now();
         } catch (_) {}
         return;
       }
@@ -551,6 +671,7 @@
           const t1 = Date.now();
           const rtt = t1 - t0;
           clockOffsetMs = data.now_ms - (t0 + Math.round(rtt / 2));
+          _lastClockSyncAt = Date.now();
         }
       } catch (_) {}
     },
@@ -565,16 +686,70 @@
         if (singleMatch && singleMatch[1] === pk) {
           const keyVal = decodeURIComponent(singleMatch[2]);
           const fbKey = encodeFbKey(keyVal);
-          if (!forceNetwork && _fbRootCache && _fbCacheUrl === fbUrl && _fbRootCache[table]) {
-            const cachedItem = _fbRootCache[table][fbKey] ?? _fbRootCache[table][keyVal];
-            return cachedItem ? [normalizeFirebaseRow(table, cachedItem)] : [];
+          if (!forceNetwork && _fbRootCache && _fbCacheUrl === fbUrl) {
+            const cachedTbl = _fbRootCache[table];
+            const cachedItem = cachedTbl ? (cachedTbl[fbKey] ?? cachedTbl[keyVal]) : null;
+            const normCached = cachedItem ? normalizeFirebaseRow(table, cachedItem) : null;
+            return normCached ? [normCached] : [];
           }
-          const res = await fetch(`${fbUrl}/${table}/${fbKey}.json`, { cache: "no-store" });
+          const res = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`, { cache: "no-store" });
           if (!res.ok) throw new Error(`Firebase select ${table} key failed (${res.status})`);
           const item = await res.json();
           cacheSetRow(fbUrl, table, fbKey, item, true);
           if (!item) return [];
-          return [normalizeFirebaseRow(table, item)];
+          const normItem = normalizeFirebaseRow(table, item);
+          return normItem ? [normItem] : [];
+        }
+        // 🔥 索引查詢快速通道：當 forceNetwork 且條件命中 .indexOn 欄位時，改發 orderBy/equalTo 僅拉取子集（大幅節省 10GB 流量）
+        if (forceNetwork && query) {
+          const idxFilter = pickFirebaseIndexedFilter(table, query);
+          if (idxFilter) {
+            const idxUrl = `${fbUrl}/${table}.json?orderBy=${encodeURIComponent(
+              JSON.stringify(idxFilter.col)
+            )}&equalTo=${encodeURIComponent(JSON.stringify(idxFilter.val))}`;
+            try {
+              const res = await fetch(idxUrl, { cache: "no-store" });
+              if (res.status === 400) {
+                // 若遠端尚未發佈 .indexOn 規則，自動降級回整表查詢並記錄避免重試 400
+                _fbIndexFallbackTables.add(table);
+              } else if (res.ok) {
+                const subObj = (await res.json()) || {};
+                const working = typeof subObj === "object" && subObj ? { ...subObj } : {};
+                applyPendingWritesToTable(table, working, idxFilter);
+                // 若快取已存在，同步合併本批新鮮子集回 _fbRootCache（並清除伺服器已刪除、符合同一索引條件的過期列）
+                const bucket = ensureCacheBucket(fbUrl, table);
+                if (bucket && typeof subObj === "object" && subObj) {
+                  Object.keys(bucket).forEach((k) => {
+                    const row = bucket[k];
+                    if (
+                      row &&
+                      typeof row === "object" &&
+                      String(row[idxFilter.col] ?? "") === String(idxFilter.val) &&
+                      !(k in subObj) &&
+                      shouldApplyRowEvent(table, k, null)
+                    ) {
+                      delete bucket[k];
+                    }
+                  });
+                  Object.entries(subObj).forEach(([k, v]) => {
+                    if (shouldApplyRowEvent(table, k, v)) {
+                      if (v === null || v === undefined) delete bucket[k];
+                      else bucket[k] = v;
+                    }
+                  });
+                }
+                const rawList = Array.isArray(working)
+                  ? working.filter(Boolean)
+                  : Object.values(working || {}).filter(Boolean);
+                const normalized = rawList
+                  .map((r) => normalizeFirebaseRow(table, r))
+                  .filter((r) => r && matchPostgrestQuery(r, query));
+                return sortAndLimitRows(normalized, query);
+              }
+            } catch (_) {
+              // 網路異常時仍交由下方主路徑統一報錯或降級
+            }
+          }
         }
         const tblMap = await fetchFirebaseTableMap(fbUrl, table, forceNetwork);
         const rawList = Array.isArray(tblMap)
@@ -606,19 +781,22 @@
             rows.map(async (raw) => {
               const prepared = prepareRowForFirebase(table, raw);
               const fbKey = encodeFbKey(prepared[pk]);
-              const chk = await fetch(`${fbUrl}/${table}/${fbKey}.json`, {
+              const chk = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`, {
                 headers: { "X-Firebase-ETag": "true" },
                 cache: "no-store",
               });
+              if (!chk.ok) {
+                throw new Error(`Firebase GET ${table}/${fbKey} failed (${chk.status})`);
+              }
               const etag = chk.headers ? chk.headers.get("ETag") : null;
-              const existing = chk.ok ? await chk.json() : null;
+              const existing = await chk.json();
               if (existing !== null && existing !== undefined) {
                 cacheSetRow(fbUrl, table, fbKey, existing, true);
                 return;
               }
               const putHeaders = { "Content-Type": "application/json" };
               if (etag) putHeaders["If-Match"] = etag;
-              const putRes = await fetch(`${fbUrl}/${table}/${fbKey}.json`, {
+              const putRes = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, {
                 method: "PUT",
                 headers: putHeaders,
                 body: JSON.stringify(prepared),
@@ -638,15 +816,16 @@
         }
 
         const batchPatch = {};
+        const pendingEntries = [];
         const out = [];
         for (const raw of rows) {
           const prepared = prepareRowForFirebase(table, raw);
           const fbKey = encodeFbKey(prepared[pk]);
           batchPatch[fbKey] = prepared;
-          cacheSetRow(fbUrl, table, fbKey, prepared);
+          pendingEntries.push([fbKey, prepared]);
           out.push(normalizeFirebaseRow(table, prepared));
         }
-        const res = await fetch(`${fbUrl}/${table}.json`, {
+        const res = await fetch(`${fbUrl}/${table}.json?print=silent`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(batchPatch),
@@ -655,6 +834,7 @@
           const txt = await res.text();
           throw new Error(`Firebase upsert ${table} failed (${res.status}): ${txt}`);
         }
+        pendingEntries.forEach(([fbKey, prepared]) => cacheSetRow(fbUrl, table, fbKey, prepared));
         return out;
       }
 
@@ -679,7 +859,7 @@
       const fbUrl = getFirebaseUrl();
       if (fbUrl) {
         const pk = table === "config" ? "key" : "id";
-        const nowIso = new Date().toISOString();
+        const nowIso = new Date(Date.now() + clockOffsetMs).toISOString();
         const patchWithTs =
           table === "tables" ||
           table === "config" ||
@@ -693,10 +873,33 @@
         if (singleMatch && singleMatch[1] === pk) {
           const keyVal = decodeURIComponent(singleMatch[2]);
           const fbKey = encodeFbKey(keyVal);
-          const chk = await fetch(`${fbUrl}/${table}/${fbKey}.json`, { cache: "no-store" });
-          const cur = chk.ok ? await chk.json() : null;
-          if (!cur) return [];
-          const res = await fetch(`${fbUrl}/${table}/${fbKey}.json`, {
+          let cur = null;
+          const cachedBucket =
+            _fbRootCache && _fbCacheUrl === fbUrl && _fbRootCache[table] && typeof _fbRootCache[table] === "object"
+              ? _fbRootCache[table]
+              : null;
+          if (cachedBucket && (fbKey in cachedBucket || keyVal in cachedBucket)) {
+            // 僅拉取 6 bytes 的主鍵欄位確認伺服器該列仍存在（99.9% 省流且徹底杜絕 PATCH 復活已刪玩家變幽靈列！）
+            const pkChk = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}/${pk}.json`, {
+              cache: "no-store",
+            });
+            if (!pkChk.ok) throw new Error(`Firebase GET ${table}/${fbKey}/${pk} failed (${pkChk.status})`);
+            const pkVal = await pkChk.json();
+            if (pkVal === null || pkVal === undefined) {
+              cacheSetRow(fbUrl, table, fbKey, null, true);
+              return [];
+            }
+            cur = cachedBucket[fbKey] ?? cachedBucket[keyVal];
+          } else {
+            const chk = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`, { cache: "no-store" });
+            if (!chk.ok) throw new Error(`Firebase GET ${table}/${fbKey} failed (${chk.status})`);
+            cur = await chk.json();
+          }
+          if (!cur || typeof cur !== "object" || cur[pk] === undefined || cur[pk] === null) {
+            cacheSetRow(fbUrl, table, fbKey, null, true);
+            return [];
+          }
+          const res = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(patchWithTs),
@@ -704,26 +907,30 @@
           if (!res.ok) throw new Error(`Firebase PATCH ${table}/${fbKey} failed (${res.status})`);
           const mergedSingle = { ...cur, ...patchWithTs };
           cacheSetRow(fbUrl, table, fbKey, mergedSingle);
-          return [normalizeFirebaseRow(table, mergedSingle)];
+          const normSingle = normalizeFirebaseRow(table, mergedSingle);
+          return normSingle ? [normSingle] : [];
         }
 
         const matched = await this.select(table, matchQuery, { forceNetwork: true });
         if (!matched.length) return [];
         const multiPatch = {};
+        const pendingUpdates = [];
         const updatedRows = [];
         for (const r of matched) {
           const merged = { ...r, ...patchWithTs };
           const fbKey = encodeFbKey(r[pk]);
           multiPatch[fbKey] = merged;
-          cacheSetRow(fbUrl, table, fbKey, merged);
-          updatedRows.push(normalizeFirebaseRow(table, merged));
+          pendingUpdates.push([fbKey, merged]);
+          const normRow = normalizeFirebaseRow(table, merged);
+          if (normRow) updatedRows.push(normRow);
         }
-        const res = await fetch(`${fbUrl}/${table}.json`, {
+        const res = await fetch(`${fbUrl}/${table}.json?print=silent`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(multiPatch),
         });
         if (!res.ok) throw new Error(`Firebase multi-update ${table} failed (${res.status})`);
+        pendingUpdates.forEach(([fbKey, merged]) => cacheSetRow(fbUrl, table, fbKey, merged));
         return updatedRows;
       }
 
@@ -744,7 +951,8 @@
       const fbUrl = getFirebaseUrl();
       if (fbUrl) {
         if (matchQuery === "id=neq.__never__") {
-          await fetch(`${fbUrl}/${table}.json`, { method: "DELETE" });
+          const res = await fetch(`${fbUrl}/${table}.json?print=silent`, { method: "DELETE" });
+          if (!res.ok) throw new Error(`Firebase DELETE ${table} failed (${res.status})`);
           if (_fbRootCache && _fbCacheUrl === fbUrl) delete _fbRootCache[table];
           return true;
         }
@@ -753,24 +961,36 @@
         if (singleMatch && singleMatch[1] === pk) {
           const rawKey = decodeURIComponent(singleMatch[2]);
           const fbKey = encodeFbKey(rawKey);
-          await fetch(`${fbUrl}/${table}/${fbKey}.json`, { method: "DELETE" });
-          cacheSetRow(fbUrl, table, fbKey, null);
+          const existedInCache = Boolean(
+            _fbRootCache &&
+              _fbCacheUrl === fbUrl &&
+              _fbRootCache[table] &&
+              (fbKey in _fbRootCache[table] || rawKey in _fbRootCache[table])
+          );
+          const res = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, { method: "DELETE" });
+          if (!res.ok) throw new Error(`Firebase DELETE ${table}/${fbKey} failed (${res.status})`);
+          cacheSetRow(fbUrl, table, fbKey, null, !existedInCache);
           if (rawKey !== fbKey && _fbRootCache && _fbRootCache[table]) delete _fbRootCache[table][rawKey];
           return true;
         }
         const matched = await this.select(table, matchQuery, { forceNetwork: true });
         if (!matched.length) return true;
         const delPatch = {};
+        const keysToClear = [];
         matched.forEach((r) => {
           const fbKey = encodeFbKey(r[pk]);
           delPatch[fbKey] = null;
-          cacheSetRow(fbUrl, table, fbKey, null);
-          if (r[pk] !== fbKey && _fbRootCache && _fbRootCache[table]) delete _fbRootCache[table][r[pk]];
+          keysToClear.push([fbKey, r[pk]]);
         });
-        await fetch(`${fbUrl}/${table}.json`, {
+        const res = await fetch(`${fbUrl}/${table}.json?print=silent`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(delPatch),
+        });
+        if (!res.ok) throw new Error(`Firebase multi-delete ${table} failed (${res.status})`);
+        keysToClear.forEach(([fbKey, rawId]) => {
+          cacheSetRow(fbUrl, table, fbKey, null);
+          if (rawId !== fbKey && _fbRootCache && _fbRootCache[table]) delete _fbRootCache[table][rawId];
         });
         return true;
       }
@@ -795,7 +1015,7 @@
       if (fbUrl) {
         const fbKey = encodeFbKey(keyVal);
         for (let attempt = 0; attempt < 10; attempt++) {
-          const chk = await fetch(`${fbUrl}/${table}/${fbKey}.json`, {
+          const chk = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`, {
             headers: { "X-Firebase-ETag": "true" },
             cache: "no-store",
           });
@@ -809,17 +1029,23 @@
             cacheSetRow(fbUrl, table, fbKey, rawCur, true);
             return { committed: false, snapshot: cur };
           }
-          const nowIso = new Date().toISOString();
+          const nowIso = new Date(Date.now() + clockOffsetMs).toISOString();
           let bodyVal = null;
           if (next !== null) {
             bodyVal = prepareRowForFirebase(table, next);
-            if (table === "tables" || table === "config" || table === "players" || table === "theme_sessions") {
+            if (
+              table === "tables" ||
+              table === "config" ||
+              table === "players" ||
+              table === "theme_sessions" ||
+              table === "claims"
+            ) {
               bodyVal.updated_at = nowIso;
             }
           }
           const putHeaders = { "Content-Type": "application/json" };
           if (etag) putHeaders["If-Match"] = etag;
-          const putRes = await fetch(`${fbUrl}/${table}/${fbKey}.json`, {
+          const putRes = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, {
             method: "PUT",
             headers: putHeaders,
             body: JSON.stringify(bodyVal),
@@ -856,59 +1082,84 @@
       return { committed: true, snapshot: (saved && saved[0]) || next };
     },
 
-    async uploadImage(file, folder = "uploads") {
-      const blob = await compressImageFile(file, 640, 0.78);
-      if (getFirebaseUrl()) {
-        return await blobToDataURL(blob);
-      }
-      const ext = "jpg";
-      const path = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-      const url = `${baseUrl}/storage/v1/object/party-media/${path}`;
-      const headers = { "Content-Type": "image/jpeg", "x-upsert": "true" };
-      if (isSupabase) {
-        headers["apikey"] = cfg.SUPABASE_ANON_KEY;
-        headers["Authorization"] = `Bearer ${cfg.SUPABASE_ANON_KEY}`;
-      }
-      try {
-        const res = await fetch(url, { method: "POST", headers, body: blob });
-        if (res.ok) {
-          return isSupabase
-            ? `${baseUrl}/storage/v1/object/public/party-media/${path}`
-            : `/storage/v1/object/public/party-media/${path}`;
-        }
-      } catch (_) {}
-      return await blobToDataURL(blob);
-    },
-
     async uploadAvatar(file) {
-      // Firebase 免綁卡免費方案：直接前端置中壓縮成 160x160 輕量高畫質 JPEG (~7KB DataURL) 存入資料庫，零 Storage 費用！
+      // Firebase 免綁卡免費方案：前端置中壓縮成 96x96 輕量清晰 JPEG (~3-6KB DataURL，16人總計僅 ~55KB)，嚴禁將未壓縮原圖寫入 DB！
       const fbUrl = getFirebaseUrl();
       if (fbUrl) {
-        const smallBlob = await compressAvatarSquare(file, 160, 0.8);
-        return await blobToDataURL(smallBlob);
+        let smallBlob = await compressAvatarSquare(file, 96, 0.6);
+        let dataUrl = await blobToDataURL(smallBlob);
+        if (dataUrl.length > 12000) {
+          smallBlob = await compressAvatarSquare(file, 80, 0.48);
+          dataUrl = await blobToDataURL(smallBlob);
+        }
+        if (dataUrl.length > 12000) {
+          throw new Error("頭貼圖片過大或格式不支援，請換一張 JPG／PNG 照片或改選可愛 Emoji 頭貼！");
+        }
+        return dataUrl;
       }
       const blob = await compressAvatarSquare(file, 256, 0.84);
       const path = `avatars/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
       const url = `${baseUrl}/storage/v1/object/party-media/${path}`;
       const headers = { "Content-Type": "image/jpeg", "x-upsert": "true" };
-      if (isSupabase) {
-        headers["apikey"] = cfg.SUPABASE_ANON_KEY;
-        headers["Authorization"] = `Bearer ${cfg.SUPABASE_ANON_KEY}`;
-      }
       try {
         const res = await fetch(url, { method: "POST", headers, body: blob });
         if (res.ok) {
-          return isSupabase
-            ? `${baseUrl}/storage/v1/object/public/party-media/${path}`
-            : `/storage/v1/object/public/party-media/${path}`;
+          return `/storage/v1/object/public/party-media/${path}`;
         }
       } catch (_) {}
-      return await blobToDataURL(blob);
+      const fallbackUrl = await blobToDataURL(blob);
+      if (fallbackUrl.length > 60000) {
+        throw new Error("頭貼圖片過大或格式不支援，請換一張 JPG／PNG 照片！");
+      }
+      return fallbackUrl;
     },
 
-    async resetRehearsal(wipePlayers = false) {
+    // 🔥 極致省流鎖屏推播頻道 (/notif_feed)：每次僅寫 ~220B 並自動修剪保留最新 20 筆 (~4KB)，供 App 背景守護器 0.2% 流量即時監聽！
+    async pushNotifEvent(ev) {
+      const fbUrl = getFirebaseUrl();
+      if (!fbUrl || !ev || !ev.kind) return;
+      try {
+        const nowMs = this.serverNowMs;
+        const id = `n_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const entry = {
+          id,
+          kind: String(ev.kind),
+          ts: nowMs,
+          actorId: String(ev.actorId || ""),
+          targetIds: Array.isArray(ev.targetIds) && ev.targetIds.length ? ev.targetIds : null,
+          excludeIds: Array.isArray(ev.excludeIds) && ev.excludeIds.length ? ev.excludeIds : null,
+          title: String(ev.title || ""),
+          body: String(ev.body || ""),
+          payload: typeof ev.payload === "string" ? ev.payload : JSON.stringify(ev.payload || {}),
+          dedupBucket: String(ev.dedupBucket || ""),
+          dedupKey: String(ev.dedupKey || ""),
+        };
+        const patch = { [id]: entry };
+        const existing =
+          _fbRootCache && _fbCacheUrl === fbUrl && _fbRootCache.notif_feed && typeof _fbRootCache.notif_feed === "object"
+            ? _fbRootCache.notif_feed
+            : null;
+        if (existing) {
+          const sorted = Object.entries(existing)
+            .filter(([, v]) => v && typeof v === "object")
+            .sort((a, b) => Number(a[1].ts || 0) - Number(b[1].ts || 0));
+          const excess = sorted.length - 19;
+          for (let i = 0; i < excess; i++) {
+            patch[sorted[i][0]] = null;
+          }
+        }
+        await fetch(`${fbUrl}/notif_feed.json?print=silent`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+      } catch (_) {}
+    },
+
+    async resetRehearsal(wipePlayers = false, cleanGlobalValue = null) {
       const fbUrl = getFirebaseUrl();
       if (fbUrl) {
+        const nowIso = new Date(Date.now() + clockOffsetMs).toISOString();
         const rootPatch = {
           ledger: null,
           missions: null,
@@ -919,7 +1170,16 @@
           theme_sessions: null,
           theme_responses: null,
           badges_awarded: null,
+          notif_feed: null,
+          __clock_probe__: null,
         };
+        if (cleanGlobalValue && typeof cleanGlobalValue === "object") {
+          rootPatch["config/global"] = {
+            key: "global",
+            value: cleanGlobalValue,
+            updated_at: nowIso,
+          };
+        }
         if (wipePlayers) {
           rootPatch.players = null;
         } else {
@@ -931,19 +1191,30 @@
               thigh_id: null,
               second_thigh_id: null,
               tested_games: [],
+              updated_at: nowIso,
             };
           });
           rootPatch.players = Object.keys(cleanedPlayers).length ? cleanedPlayers : null;
         }
-        await fetch(`${fbUrl}/.json`, {
+        const res = await fetch(`${fbUrl}/.json?print=silent`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(rootPatch),
         });
+        if (!res.ok) {
+          throw new Error(`Firebase 彩排清空失敗 (HTTP ${res.status})`);
+        }
+        _pendingLocalWrites.forEach((entry) => {
+          if (entry && entry.timer) clearTimeout(entry.timer);
+        });
+        _pendingLocalWrites.clear();
         _fbRootCache = null;
         return true;
       }
 
+      if (cleanGlobalValue && typeof cleanGlobalValue === "object") {
+        await PartyDB.upsert("config", [{ key: "global", value: cleanGlobalValue }]);
+      }
       if (!isSupabase) {
         try {
           const res = await fetch(`${baseUrl}/api/reset`, {
@@ -980,17 +1251,74 @@
       return true;
     },
 
-    invalidateCacheAndSync() {
-      _fbRootCache = null;
+    pauseStream(nativeEpoch = 0) {
+      // 防 iOS WKWebView 凍結排隊的 pauseStream() 在解鎖回前景後誤殺剛恢復的 SSE！
+      if (document.visibilityState === "visible") return;
+      if (nativeEpoch > 0 && nativeEpoch < _lastNativeLifecycleEpoch) return;
+      if (nativeEpoch > _lastNativeLifecycleEpoch) _lastNativeLifecycleEpoch = nativeEpoch;
+      if (typeof _activeSsePause === "function") {
+        try {
+          _activeSsePause();
+        } catch (_) {}
+      }
+    },
+
+    resumeStream(nativeEpoch = 0) {
+      if (nativeEpoch > _lastNativeLifecycleEpoch) _lastNativeLifecycleEpoch = nativeEpoch;
+      if (typeof _activeSseResume === "function") {
+        try {
+          _activeSseResume();
+        } catch (_) {}
+      }
+    },
+
+    invalidateCacheAndSync(forceReload = false, nativeEpoch = 0) {
+      if (_nativeResumeDeferTimer) {
+        clearTimeout(_nativeResumeDeferTimer);
+        _nativeResumeDeferTimer = null;
+      }
+      if (nativeEpoch > _lastNativeLifecycleEpoch) {
+        _lastNativeLifecycleEpoch = nativeEpoch;
+      }
+      const now = Date.now();
+      const wasPaused = _isSsePaused;
+      // 若剛從背景暫停解除，絕不可被 800ms 防抖或 2s 去重鎖攔截，必須立刻喚醒 SSE！
+      if (!wasPaused) {
+        if (!forceReload && now - _lastResumeSyncAt < 800) {
+          return;
+        }
+        // 若過去 2 秒內已剛啟動 SSE 重連，勿因重複事件中止再拉一次整包
+        if (_sseReconnectStartedAt > 0 && now - _sseReconnectStartedAt < 2000) {
+          return;
+        }
+      }
+      _lastResumeSyncAt = now;
       _pendingLocalWrites.forEach((p) => {
         if (p && p.timer) clearTimeout(p.timer);
       });
       _pendingLocalWrites.clear();
-      if (typeof _activeSseReconnect === "function") {
+
+      if (getFirebaseUrl() && typeof _activeSseReconnect === "function") {
+        let state = "disconnected";
         try {
-          _activeSseReconnect();
+          state = _activeSseReconnect(Boolean(forceReload));
         } catch (_) {}
+        if (state === "healthy" && _fbRootCache && !forceReload) {
+          // SSE 在 35 秒心跳週期內健康連線且快取完整：0 流量直接同步畫面！
+          notifyAllSubscribers({ resume: true });
+          return;
+        }
+        // 已觸發 SSE 重連：直接吃 SSE 連上後帶回的 put / 填快取（不並發重複 GET /.json），8 秒仍未到才降級拉一次
+        if (_resumeFallbackTimer) clearTimeout(_resumeFallbackTimer);
+        _resumeFallbackTimer = setTimeout(() => {
+          _resumeFallbackTimer = null;
+          if (_isSsePaused) return;
+          _fbRootCache = null;
+          notifyAllSubscribers({ forceResume: true });
+        }, 8000);
+        return;
       }
+      _fbRootCache = null;
       notifyAllSubscribers({ forceResume: true });
     },
 
@@ -1010,39 +1338,124 @@
 
       const fbUrl = getFirebaseUrl();
       if (fbUrl) {
-        // 🔥 Firebase Realtime Database 原生 SSE 增量串流監聽 + 100ms 合併防抖
+        // 🔥 Firebase Realtime Database 原生 SSE 增量串流監聽 + 退避重連 + 退背景暫停（徹底守住 10GB 免費額度！）
         let stopped = false;
+        let pausedByNative = false;
         let abortCtrl = null;
         let sseConnected = false;
+        let isFirstConnect = true;
         let skipInitialEmit = true;
+        let lastSseActivityAt = 0;
+        let fastReconnect = false;
+        let backoffAttempt = 0;
+        let wakeRetrySleep = null;
+        let wakePauseSleep = null;
 
-        _activeSseReconnect = () => {
-          if (stopped) return;
-          if (!sseConnected && abortCtrl) {
+        const wakeAllSleeps = () => {
+          if (wakePauseSleep) {
+            const wp = wakePauseSleep;
+            wakePauseSleep = null;
+            wp();
+          }
+          if (wakeRetrySleep) {
+            const w = wakeRetrySleep;
+            wakeRetrySleep = null;
+            w();
+          }
+        };
+
+        _activeSsePause = () => {
+          if (stopped || pausedByNative) return;
+          pausedByNative = true;
+          _isSsePaused = true;
+          sseConnected = false;
+          _sseReconnectStartedAt = 0;
+          if (_resumeFallbackTimer) {
+            clearTimeout(_resumeFallbackTimer);
+            _resumeFallbackTimer = null;
+          }
+          if (abortCtrl) {
             try {
               abortCtrl.abort();
             } catch (_) {}
           }
         };
 
+        _activeSseResume = () => {
+          if (stopped || !pausedByNative) return;
+          pausedByNative = false;
+          _isSsePaused = false;
+          fastReconnect = true;
+          backoffAttempt = 0;
+          _sseReconnectStartedAt = Date.now();
+          wakeAllSleeps();
+        };
+
+        _activeSseReconnect = (force = false) => {
+          if (stopped) return "stopped";
+          const wasPaused = pausedByNative;
+          pausedByNative = false;
+          _isSsePaused = false;
+          const staleMs = lastSseActivityAt > 0 ? Date.now() - lastSseActivityAt : Infinity;
+          // Firebase RTDB keep-alive 為每 30 秒一次，門檻設 35 秒避免健康長連線每次切回前景都被誤砍重抓全庫！
+          if (!force && !wasPaused && sseConnected && staleMs <= 35000) {
+            return "healthy";
+          }
+          fastReconnect = true;
+          backoffAttempt = 0;
+          sseConnected = false;
+          _sseReconnectStartedAt = Date.now();
+          wakeAllSleeps();
+          if (abortCtrl) {
+            try {
+              abortCtrl.abort();
+            } catch (_) {}
+          }
+          return "reconnecting";
+        };
+
         const connectFirebaseStream = async () => {
+          const BACKOFF_MS = [2500, 5000, 10000, 20000, 60000];
           while (!stopped) {
+            if (pausedByNative) {
+              await new Promise((resolve) => {
+                wakePauseSleep = resolve;
+              });
+              continue;
+            }
+            fastReconnect = false;
+            let connectTimer = null;
             try {
               abortCtrl = new AbortController();
-              skipInitialEmit = true;
+              const curCtrl = abortCtrl;
+              // 12 秒連線逾時：防止切換 Wi-Fi/5G 時 fetch() 永久卡死退化成長時間輪詢
+              connectTimer = setTimeout(() => {
+                try {
+                  curCtrl.abort();
+                } catch (_) {}
+              }, 12000);
+              skipInitialEmit = false;
+              // 冷啟動與重連啟動 fetch 前一律標記起始時間，避免 1.2s fallback 或短暫喚醒重複砍掉進行中的 /.json 串流
+              _sseReconnectStartedAt = Date.now();
               const res = await fetch(`${fbUrl}/.json`, {
                 headers: { Accept: "text/event-stream" },
-                signal: abortCtrl.signal,
+                signal: curCtrl.signal,
               });
+              clearTimeout(connectTimer);
+              connectTimer = null;
               if (!res.ok || !res.body) throw new Error("SSE stream unavailable");
               sseConnected = true;
+              backoffAttempt = 0;
+              lastSseActivityAt = Date.now();
               const reader = res.body.getReader();
               const decoder = new TextDecoder();
               let buf = "";
-              while (!stopped) {
+              while (!stopped && !pausedByNative) {
                 const { value, done } = await reader.read();
                 if (done) break;
-                buf += decoder.decode(value, { stream: true });
+                lastSseActivityAt = Date.now();
+                backoffAttempt = 0;
+                buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
                 let idx;
                 while ((idx = buf.indexOf("\n\n")) !== -1) {
                   const block = buf.slice(0, idx);
@@ -1053,14 +1466,31 @@
                     if (ln.startsWith("event:")) evType = ln.slice(6).trim();
                     else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
                   });
+                  if (evType === "cancel" || evType === "auth_revoked") {
+                    throw new Error(`SSE ${evType}`);
+                  }
+                  if (evType === "keep-alive") {
+                    _fbCacheAt = Date.now();
+                    continue;
+                  }
                   if (evType === "put" || evType === "patch") {
+                    if (_resumeFallbackTimer) {
+                      clearTimeout(_resumeFallbackTimer);
+                      _resumeFallbackTimer = null;
+                    }
+                    _sseReconnectStartedAt = 0;
                     let applied = false;
-                    let ignoreProbe = false;
+                    let silentEvent = false;
                     try {
                       const parsed = JSON.parse(dataLines.join("\n"));
                       if (parsed && typeof parsed === "object" && "path" in parsed) {
-                        if (String(parsed.path || "").startsWith("/__clock_probe__")) {
-                          ignoreProbe = true;
+                        const pStr = String(parsed.path || "");
+                        if (pStr.startsWith("/__clock_probe__")) {
+                          silentEvent = true;
+                        } else if (pStr.startsWith("/notif_feed")) {
+                          // 靜默更新 /notif_feed 供自動修剪參考，不觸發 UI 重繪
+                          applyFirebaseSseEvent(fbUrl, evType, parsed.path, parsed.data);
+                          silentEvent = true;
                         } else {
                           applied = applyFirebaseSseEvent(fbUrl, evType, parsed.path, parsed.data);
                         }
@@ -1068,9 +1498,13 @@
                     } catch (_) {
                       _fbRootCache = null;
                     }
-                    if (ignoreProbe) continue;
+                    if (silentEvent) continue;
+                    const hadPrimeWaiters = _fbStreamPrimeWaiters.length > 0;
                     if (!applied) _fbRootCache = null;
-                    if (skipInitialEmit) {
+                    else resolveStreamPrimeWaiters();
+                    const wasFirstConnect = isFirstConnect;
+                    isFirstConnect = false;
+                    if (skipInitialEmit || (wasFirstConnect && hadPrimeWaiters)) {
                       skipInitialEmit = false;
                     } else {
                       scheduleEmit({ firebaseStream: true });
@@ -1079,41 +1513,89 @@
                 }
               }
             } catch (_) {
+              if (connectTimer) clearTimeout(connectTimer);
               sseConnected = false;
+              // 若是主動 fastReconnect 觸發 abort()，保留 _sseReconnectStartedAt 2 秒防重鎖不歸零
+              if (!fastReconnect) _sseReconnectStartedAt = 0;
             }
             sseConnected = false;
-            if (!stopped) {
-              await new Promise((r) => setTimeout(r, 2500));
+            if (!stopped && !pausedByNative) {
+              const delayMs = fastReconnect
+                ? 120
+                : BACKOFF_MS[Math.min(backoffAttempt, BACKOFF_MS.length - 1)];
+              if (!fastReconnect) backoffAttempt = Math.min(backoffAttempt + 1, BACKOFF_MS.length - 1);
+              await new Promise((resolve) => {
+                const t = setTimeout(() => {
+                  wakeRetrySleep = null;
+                  resolve();
+                }, delayMs);
+                wakeRetrySleep = () => {
+                  clearTimeout(t);
+                  resolve();
+                };
+              });
             }
           }
         };
         connectFirebaseStream();
         const onVisibilityResume = () => {
           if (document.visibilityState === "visible") {
-            _fbRootCache = null;
-            this.syncClock().catch(() => {});
-            if (!sseConnected && abortCtrl) {
-              try {
-                abortCtrl.abort();
-              } catch (_) {}
+            const now = Date.now();
+            // 手機時鐘不需每分鐘寫庫廣播，每 30 分鐘重校一次即可（大幅減少全場 __clock_probe__ 廣播）
+            if (now - _lastClockSyncAt > 1800000) {
+              _lastClockSyncAt = now;
+              this.syncClock().catch(() => {});
             }
-            scheduleEmit({ resume: true });
+            // 原生 Android/iOS App 內統一交由 Flutter onNativeResume(seenMap) 先灌入已看推播鍵再喚醒 SSE（避開雙重推播與搶跑！），保留 1.2s 保底備援
+            const inNativeApp = Boolean(
+              window.__NYE_NATIVE_DEVICE_ID__ && String(window.__NYE_NATIVE_DEVICE_ID__).trim()
+            );
+            if (inNativeApp) {
+              if (_nativeResumeDeferTimer) clearTimeout(_nativeResumeDeferTimer);
+              _nativeResumeDeferTimer = setTimeout(() => {
+                _nativeResumeDeferTimer = null;
+                if (document.visibilityState === "visible") {
+                  this.invalidateCacheAndSync(false);
+                }
+              }, 1200);
+              return;
+            }
+            this.invalidateCacheAndSync(false);
           }
         };
         document.addEventListener("visibilitychange", onVisibilityResume);
         window.addEventListener("pageshow", onVisibilityResume);
 
-        // 僅在 SSE 斷線或超過 18 秒未收到增量更新時做一次低頻保底校準
+        // 僅在 SSE 斷線或半開逾時 (>45s) 時重連；退背景暫停時 0 輪詢，斷線降級輪詢拉長至 60s 徹底防爆流！
         const pollTimer = setInterval(() => {
-          if (!sseConnected || Date.now() - _fbCacheAt > 18000) {
+          if (pausedByNative) return;
+          const now = Date.now();
+          if (sseConnected && lastSseActivityAt > 0 && now - lastSseActivityAt > 45000) {
+            if (typeof _activeSseReconnect === "function") _activeSseReconnect(true);
+            return;
+          }
+          if (!sseConnected && (!_fbRootCache || now - _fbCacheAt > 60000)) {
             _fbRootCache = null;
             scheduleEmit({ poll: true });
           }
-        }, 9000);
+        }, 12000);
         return () => {
           stopped = true;
+          pausedByNative = false;
+          _isSsePaused = false;
+          wakeAllSleeps();
           _activeSubscribers.delete(scheduleEmit);
           if (_activeSseReconnect) _activeSseReconnect = null;
+          if (_activeSsePause) _activeSsePause = null;
+          if (_activeSseResume) _activeSseResume = null;
+          if (_nativeResumeDeferTimer) {
+            clearTimeout(_nativeResumeDeferTimer);
+            _nativeResumeDeferTimer = null;
+          }
+          if (_resumeFallbackTimer) {
+            clearTimeout(_resumeFallbackTimer);
+            _resumeFallbackTimer = null;
+          }
           document.removeEventListener("visibilitychange", onVisibilityResume);
           window.removeEventListener("pageshow", onVisibilityResume);
           if (debounceTimer) clearTimeout(debounceTimer);
@@ -1139,46 +1621,6 @@
           clearInterval(pollTimer);
         };
       }
-      if (isSupabase && window.WebSocket) {
-        try {
-          const wsUrl =
-            baseUrl.replace(/^http/, "ws") +
-            `/realtime/v1/websocket?apikey=${encodeURIComponent(cfg.SUPABASE_ANON_KEY)}&vsn=1.0.0`;
-          const ws = new WebSocket(wsUrl);
-          ws.onopen = () => {
-            ws.send(
-              JSON.stringify({
-                topic: "realtime:public",
-                event: "phx_join",
-                payload: {
-                  config: {
-                    postgres_changes: [{ event: "*", schema: "public" }],
-                  },
-                },
-                ref: "1",
-              })
-            );
-          };
-          ws.onmessage = (msg) => {
-            try {
-              const d = JSON.parse(msg.data);
-              if (d.event === "postgres_changes") scheduleEmit(d.payload);
-            } catch (_) {}
-          };
-          const hb = setInterval(() => {
-            if (ws.readyState === 1) {
-              ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }));
-            }
-          }, 25000);
-          pollTimer = setInterval(() => scheduleEmit({ poll: true }), 12000);
-          return () => {
-            if (debounceTimer) clearTimeout(debounceTimer);
-            clearInterval(hb);
-            clearInterval(pollTimer);
-            ws.close();
-          };
-        } catch (_) {}
-      }
       pollTimer = setInterval(() => scheduleEmit({ poll: true }), 6000);
       return () => {
         if (debounceTimer) clearTimeout(debounceTimer);
@@ -1187,39 +1629,8 @@
     },
   };
 
-  function compressImageFile(file, maxDim = 960, quality = 0.82) {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        const img = new Image();
-        img.onload = () => {
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            if (width >= height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, width, height);
-          canvas.toBlob((b) => resolve(b || file), "image/jpeg", quality);
-        };
-        img.onerror = () => resolve(file);
-        img.src = ev.target.result;
-      };
-      reader.onerror = () => resolve(file);
-      reader.readAsDataURL(file);
-    });
-  }
-
   function compressAvatarSquare(file, size = 256, quality = 0.84) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (ev) => {
         const img = new Image();
@@ -1232,20 +1643,29 @@
           canvas.height = size;
           const ctx = canvas.getContext("2d");
           ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-          canvas.toBlob((b) => resolve(b || file), "image/jpeg", quality);
+          canvas.toBlob(
+            (b) => {
+              if (b) resolve(b);
+              else reject(new Error("頭貼圖片壓縮失敗，請改選其他照片或 Emoji 頭貼！"));
+            },
+            "image/jpeg",
+            quality
+          );
         };
-        img.onerror = () => resolve(file);
+        img.onerror = () =>
+          reject(new Error("此圖片格式瀏覽器無法解碼（例如部分 HEIC），請改選 JPG／PNG 或先截圖後再上傳！"));
         img.src = ev.target.result;
       };
-      reader.onerror = () => resolve(file);
+      reader.onerror = () => reject(new Error("讀取頭貼照片失敗，請重試！"));
       reader.readAsDataURL(file);
     });
   }
 
   function blobToDataURL(blob) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const r = new FileReader();
       r.onload = () => resolve(r.result);
+      r.onerror = () => reject(new Error("圖片編碼失敗，請重試！"));
       r.readAsDataURL(blob);
     });
   }
@@ -1418,6 +1838,8 @@
           ? [880, 880]
           : type === "thunder"
           ? [180, 92, 55]
+          : type === "firecrackers"
+          ? [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98]
           : [440, 554.37];
       notes.forEach((freq, i) => {
         const osc = ctx.createOscillator();
@@ -1497,7 +1919,7 @@
 
       stopCanvasFx();
 
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(1.5, window.devicePixelRatio || 1);
       canvas.width = Math.floor(window.innerWidth * dpr);
       canvas.height = Math.floor(window.innerHeight * dpr);
       canvas.style.display = "block";
@@ -1510,19 +1932,19 @@
       const floaters = [];
 
       const spawnBurst = (cx, cy) => {
-        const count = 42;
+        const count = 28;
         const baseColor = palette[Math.floor(Math.random() * palette.length)];
         for (let i = 0; i < count; i++) {
           const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.18;
-          const spd = (2.2 + Math.random() * 5.2) * dpr;
+          const spd = (2.2 + Math.random() * 5.0) * dpr;
           sparks.push({
             x: cx,
             y: cy,
             vx: Math.cos(ang) * spd,
             vy: Math.sin(ang) * spd,
             alpha: 1,
-            decay: 0.015 + Math.random() * 0.012,
-            radius: (2.2 + Math.random() * 2.2) * dpr,
+            decay: 0.018 + Math.random() * 0.012,
+            radius: (2.2 + Math.random() * 2.0) * dpr,
             color: Math.random() < 0.3 ? "#fef08a" : baseColor,
           });
         }
@@ -1531,7 +1953,7 @@
       const w = () => canvas.width;
       const h = () => canvas.height;
       spawnBurst(w() * 0.5, h() * 0.26);
-      const delays = durationMs <= 2000 ? [220, 520, 880] : [260, 580, 950, 1380, 1850, 2350];
+      const delays = durationMs <= 2000 ? [220, 560] : [260, 620, 1020, 1480];
       _fwBurstTimers = delays
         .filter((d) => d < durationMs - 200)
         .map((delay) =>
@@ -1545,7 +1967,7 @@
 
       if (showCelebration) {
         const icons = ["🎆", "✨", "🎉", "🥂", "🌟"];
-        for (let i = 0; i < 28; i++) {
+        for (let i = 0; i < 20; i++) {
           floaters.push({
             x: Math.random() * w(),
             y: -Math.random() * h() * 0.8 - 20 * dpr,
@@ -1575,16 +1997,17 @@
             sparks.splice(i, 1);
             continue;
           }
-          ctx.save();
-          ctx.globalAlpha = Math.max(0, p.alpha);
+          ctx.globalAlpha = Math.max(0, p.alpha * 0.35);
           ctx.fillStyle = p.color;
-          ctx.shadowColor = p.color;
-          ctx.shadowBlur = 8 * dpr;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.radius * 2.1, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = Math.max(0, p.alpha);
           ctx.beginPath();
           ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
           ctx.fill();
-          ctx.restore();
         }
+        ctx.globalAlpha = 1;
 
         if (showCelebration) {
           ctx.textAlign = "center";
@@ -1628,7 +2051,7 @@
 
       stopCanvasFx();
 
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(1.5, window.devicePixelRatio || 1);
       canvas.width = Math.floor(window.innerWidth * dpr);
       canvas.height = Math.floor(window.innerHeight * dpr);
       canvas.style.display = "block";
@@ -1674,17 +2097,19 @@
             continue;
           }
           ctx.save();
-          ctx.globalAlpha = Math.max(0, b.alpha);
-          ctx.strokeStyle = "#e0f2fe";
-          ctx.shadowColor = "#38bdf8";
-          ctx.shadowBlur = 18 * dpr;
-          ctx.lineWidth = b.width;
           ctx.lineJoin = "round";
           ctx.beginPath();
           b.pts.forEach((pt, idx) => {
             if (idx === 0) ctx.moveTo(pt.x, pt.y);
             else ctx.lineTo(pt.x, pt.y);
           });
+          ctx.globalAlpha = Math.max(0, b.alpha * 0.35);
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = b.width * 2.4;
+          ctx.stroke();
+          ctx.globalAlpha = Math.max(0, b.alpha);
+          ctx.strokeStyle = "#e0f2fe";
+          ctx.lineWidth = b.width;
           ctx.stroke();
           ctx.restore();
         }
@@ -1778,36 +2203,6 @@
           await Notification.requestPermission();
         }
       } catch (_) {}
-      return true;
-    },
-
-    async requestPermissionAndTest() {
-      PartyFX.unlockAudio();
-      PartyFX.playTone("win");
-      PartyFX.haptic("heavy");
-      const bridge2 = window.NYEPartyBridge;
-      if (bridge2 && bridge2.postMessage) {
-        setTimeout(() => {
-          try {
-            bridge2.postMessage(
-              JSON.stringify({
-                type: "notify",
-                title: "🔔 跨年英雄紀元測試成功！",
-                body: "推播橫幅、派對鈴聲與手機震動皆運作正常！",
-              })
-            );
-          } catch (_) {}
-        }, 420);
-        return true;
-      }
-      if ("Notification" in window) {
-        const perm = await Notification.requestPermission();
-        if (perm === "granted") {
-          new Notification("🔔 跨年英雄紀元測試成功！", {
-            body: "推播與派對音效皆正常運作！",
-          });
-        }
-      }
       return true;
     },
   };

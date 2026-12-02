@@ -1,6 +1,33 @@
 {
   "rules": {
     ".read": "now < 1804003200000",
-    ".write": "now < 1804003200000"
+    ".write": "now < 1804003200000",
+    "theme_responses": {
+      ".indexOn": ["session_id", "player_id"]
+    },
+    "cheers": {
+      ".indexOn": ["table_id", "supporter_id"]
+    },
+    "claims": {
+      ".indexOn": ["applicant_id", "status"]
+    },
+    "claim_approvals": {
+      ".indexOn": ["claim_id", "approver_id"]
+    },
+    "ledger": {
+      ".indexOn": ["player_id", "day_key"]
+    },
+    "tables": {
+      ".indexOn": ["status"]
+    },
+    "missions": {
+      ".indexOn": ["player_id"]
+    },
+    "badges_awarded": {
+      ".indexOn": ["player_id"]
+    },
+    "notif_feed": {
+      ".indexOn": ["ts"]
+    }
   }
 }

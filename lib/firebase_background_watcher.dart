@@ -37,8 +37,9 @@ typedef BackgroundNotifyCallback = Future<void> Function(
   String payload,
 );
 
-/// 鎖屏／背景狀態下的原生 Firebase 即時監聽守護器
-/// 解決手機螢幕鎖定時 WebView JS 被系統凍結收不到推播的問題（q2）
+/// 鎖屏／背景狀態下的原生 Firebase 極致省流即時推播守護器（v1.0.24）
+/// 僅訂閱超輕量 `/notif_feed.json`（~4 KB 環形緩衝，非 2 MB 全庫 `/.json`），
+/// 降低背景下載流量 99.7% 以上，徹底守住免費 Spark 10 GB 額度！
 class FirebaseBackgroundWatcher {
   final String firebaseDbUrl;
   final String playerId;
@@ -48,39 +49,41 @@ class FirebaseBackgroundWatcher {
 
   bool _running = false;
   bool _primed = false;
+  bool _sseConnected = false;
+  DateTime _lastSseActivity = DateTime.fromMillisecondsSinceEpoch(0);
+  Completer<void>? _primeCompleter;
+  Future<void> _frameChain = Future<void>.value();
+  HttpClient? _pollClient;
+  int _reconnectAttempts = 0;
   HttpClient? _sseClient;
   StreamSubscription<String>? _sseSub;
   Timer? _pollTimer;
   Timer? _reconnectTimer;
 
-  Map<String, dynamic> _players = <String, dynamic>{};
-  Map<String, dynamic> _tables = <String, dynamic>{};
-  Map<String, dynamic> _claims = <String, dynamic>{};
-  Map<String, dynamic> _themes = <String, dynamic>{};
-
-  final Set<String> _seenTableIds = <String>{};
-  final Set<String> _seenNudgeKeys = <String>{};
-  final Set<String> _seenClaimIds = <String>{};
-  final Set<String> _seenApprovedMyClaimIds = <String>{};
-  final Set<String> _seenThemeIds = <String>{};
+  final Map<String, Map<String, dynamic>> _feed =
+      <String, Map<String, dynamic>>{};
+  final Set<String> _seenEventIds = <String>{};
 
   final Set<String> _emittedTables = <String>{};
   final Set<String> _emittedNudges = <String>{};
   final Set<String> _emittedClaims = <String>{};
   final Set<String> _emittedApprovedClaims = <String>{};
   final Set<String> _emittedThemes = <String>{};
+  final Set<String> _emittedScenes = <String>{};
 
   FirebaseBackgroundWatcher({
     required this.firebaseDbUrl,
     required this.playerId,
     required this.onNotify,
     this.httpClientFactory,
-    this.pollInterval = const Duration(seconds: 10),
+    this.pollInterval = const Duration(seconds: 120),
   });
 
   bool get isRunning => _running;
 
   String get _cleanBaseUrl => firebaseDbUrl.trim().replaceAll(RegExp(r'/+$'), '');
+
+  Uri get _feedUri => Uri.parse('$_cleanBaseUrl/notif_feed.json');
 
   HttpClient _newClient() {
     final c = httpClientFactory != null ? httpClientFactory!() : HttpClient();
@@ -91,18 +94,40 @@ class FirebaseBackgroundWatcher {
   Future<void> start() async {
     if (_running || playerId.trim().isEmpty || _cleanBaseUrl.isEmpty) return;
     _running = true;
-    await pollOnce();
+    _primeCompleter = Completer<void>();
+    await _connectSse();
     if (!_running) return;
-    _connectSse();
+    if (_sseConnected && !_primed && _primeCompleter != null) {
+      await _primeCompleter!.future.timeout(
+        const Duration(seconds: 8),
+        onTimeout: () {},
+      );
+    }
+    if (_running && !_primed) {
+      await pollOnce();
+    }
+    if (!_running) return;
     _pollTimer = Timer.periodic(pollInterval, (_) {
-      if (_running) {
+      if (!_running) return;
+      final stale =
+          DateTime.now().difference(_lastSseActivity) >
+          const Duration(seconds: 70);
+      if (!_sseConnected) {
         pollOnce();
+      } else if (stale) {
+        _sseConnected = false;
+        _connectSse();
       }
     });
   }
 
   Map<String, List<String>> stopAndDrainSeenKeys() {
     _running = false;
+    _sseConnected = false;
+    if (_primeCompleter != null && !_primeCompleter!.isCompleted) {
+      _primeCompleter!.complete();
+    }
+    _primeCompleter = null;
     _pollTimer?.cancel();
     _pollTimer = null;
     _reconnectTimer?.cancel();
@@ -111,6 +136,8 @@ class FirebaseBackgroundWatcher {
     _sseSub = null;
     _sseClient?.close(force: true);
     _sseClient = null;
+    _pollClient?.close(force: true);
+    _pollClient = null;
 
     final out = <String, List<String>>{
       'tables': _emittedTables.toList(),
@@ -118,55 +145,84 @@ class FirebaseBackgroundWatcher {
       'claims': _emittedClaims.toList(),
       'approvedClaims': _emittedApprovedClaims.toList(),
       'themes': _emittedThemes.toList(),
+      'scenes': _emittedScenes.toList(),
     };
     _emittedTables.clear();
     _emittedNudges.clear();
     _emittedClaims.clear();
     _emittedApprovedClaims.clear();
     _emittedThemes.clear();
+    _emittedScenes.clear();
     return out;
   }
 
   Future<void> pollOnce() async {
     if (!_running) return;
     final client = _newClient();
+    _pollClient = client;
     try {
-      final uri = Uri.parse('$_cleanBaseUrl/.json');
-      final req = await client.getUrl(uri);
+      final req = await client.getUrl(_feedUri);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
       final res = await req.close().timeout(const Duration(seconds: 8));
+      if (!_running) return;
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final raw = await utf8.decoder.bind(res).join();
+        if (!_running) return;
         final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          await _ingestRootMap(Map<String, dynamic>.from(decoded));
+        if (decoded == null) {
+          await _enqueueWork(() => _replaceFeed(<String, dynamic>{}));
+        } else if (decoded is Map) {
+          await _enqueueWork(
+            () => _replaceFeed(Map<String, dynamic>.from(decoded)),
+          );
         }
       }
     } catch (_) {
       // 忽略背景暫時斷網，等待下一次輪詢或 SSE 重連
     } finally {
+      if (identical(_pollClient, client)) _pollClient = null;
       client.close(force: true);
     }
   }
 
+  Future<void> _enqueueWork(Future<void> Function() task) {
+    final next = _frameChain.then((_) async {
+      if (!_running) return;
+      await task();
+    });
+    _frameChain = next.catchError((_) {});
+    return next;
+  }
+
   Future<void> _connectSse() async {
     if (!_running) return;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _sseSub?.cancel();
     _sseClient?.close(force: true);
     final client = _newClient();
     _sseClient = client;
 
     try {
-      final uri = Uri.parse('$_cleanBaseUrl/.json');
-      final req = await client.getUrl(uri);
+      final req = await client.getUrl(_feedUri);
       req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       final res = await req.close().timeout(const Duration(seconds: 10));
+      if (!identical(_sseClient, client)) {
+        client.close(force: true);
+        return;
+      }
       if (!_running || res.statusCode != 200) {
-        _scheduleReconnect();
+        client.close(force: true);
+        if (identical(_sseClient, client)) _sseClient = null;
+        _sseConnected = false;
+        if (_running) _scheduleReconnect();
         return;
       }
 
+      _sseConnected = true;
+      _reconnectAttempts = 0;
+      _lastSseActivity = DateTime.now();
       String currentEvent = 'message';
       final dataLines = <String>[];
 
@@ -175,14 +231,16 @@ class FirebaseBackgroundWatcher {
           .transform(const LineSplitter())
           .listen(
             (line) {
-              if (!_running) return;
+              if (!_running || !identical(_sseClient, client)) return;
+              _reconnectAttempts = 0;
+              _lastSseActivity = DateTime.now();
               if (line.isEmpty) {
                 if (dataLines.isNotEmpty) {
                   final rawData = dataLines.join('\n');
                   final ev = currentEvent;
                   dataLines.clear();
                   currentEvent = 'message';
-                  _handleSseFrame(ev, rawData);
+                  _enqueueWork(() => _handleSseFrame(ev, rawData));
                 }
                 return;
               }
@@ -192,11 +250,23 @@ class FirebaseBackgroundWatcher {
                 dataLines.add(line.substring(5).trim());
               }
             },
-            onError: (_) => _scheduleReconnect(),
-            onDone: _scheduleReconnect,
+            onError: (_) {
+              if (!identical(_sseClient, client)) return;
+              _sseConnected = false;
+              _scheduleReconnect();
+            },
+            onDone: () {
+              if (!identical(_sseClient, client)) return;
+              _sseConnected = false;
+              _scheduleReconnect();
+            },
             cancelOnError: true,
           );
     } catch (_) {
+      client.close(force: true);
+      if (!identical(_sseClient, client)) return;
+      _sseClient = null;
+      _sseConnected = false;
       _scheduleReconnect();
     }
   }
@@ -204,12 +274,16 @@ class FirebaseBackgroundWatcher {
   void _scheduleReconnect() {
     if (!_running) return;
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 5), () {
+    final sec = (5 << _reconnectAttempts).clamp(5, 30);
+    if (_reconnectAttempts < 4) _reconnectAttempts++;
+    _reconnectTimer = Timer(Duration(seconds: sec), () {
+      _reconnectTimer = null;
       if (_running) _connectSse();
     });
   }
 
   Future<void> _handleSseFrame(String eventType, String rawData) async {
+    if (!_running) return;
     if (eventType != 'put' && eventType != 'patch') return;
     try {
       final decoded = jsonDecode(rawData);
@@ -217,18 +291,27 @@ class FirebaseBackgroundWatcher {
       final path = (decoded['path'] as String?) ?? '/';
       final data = decoded['data'];
       if (path == '/') {
+        if (data == null) {
+          if (eventType == 'put') {
+            await _replaceFeed(<String, dynamic>{});
+          }
+          return;
+        }
         if (data is Map) {
           if (eventType == 'put') {
-            await _ingestRootMap(Map<String, dynamic>.from(data));
+            await _replaceFeed(Map<String, dynamic>.from(data));
           } else {
-            final merged = <String, dynamic>{
-              'players': _players,
-              'tables': _tables,
-              'claims': _claims,
-              'theme_sessions': _themes,
-              ...Map<String, dynamic>.from(data),
-            };
-            await _ingestRootMap(merged);
+            data.forEach((k, v) {
+              final ks = k.toString();
+              if (v == null) {
+                _feed.remove(ks);
+              } else if (v is Map) {
+                final row = Map<String, dynamic>.from(v);
+                row['id'] ??= ks;
+                _feed[ks] = row;
+              }
+            });
+            await _evaluateFeed();
           }
         }
         return;
@@ -236,238 +319,135 @@ class FirebaseBackgroundWatcher {
 
       final segs = path.split('/').where((s) => s.isNotEmpty).toList();
       if (segs.isEmpty) return;
-      final col = segs[0];
-      Map<String, dynamic>? targetCol;
-      if (col == 'players') targetCol = _players;
-      if (col == 'tables') targetCol = _tables;
-      if (col == 'claims') targetCol = _claims;
-      if (col == 'theme_sessions') targetCol = _themes;
-      if (targetCol == null) return;
-
-      if (segs.length == 1) {
-        if (data == null && eventType == 'put') {
-          targetCol.clear();
-        } else if (data is Map) {
-          if (eventType == 'put') targetCol.clear();
-          targetCol.addAll(Map<String, dynamic>.from(data));
-        }
-      } else if (segs.length == 2) {
-        final rowId = segs[1];
-        if (data == null && eventType == 'put') {
-          targetCol.remove(rowId);
-        } else if (data is Map) {
-          if (eventType == 'patch' && targetCol[rowId] is Map) {
-            targetCol[rowId] = <String, dynamic>{
-              ...Map<String, dynamic>.from(targetCol[rowId] as Map),
-              ...Map<String, dynamic>.from(data),
-            };
-          } else {
-            targetCol[rowId] = Map<String, dynamic>.from(data);
-          }
-        }
-      } else {
-        // 深層路徑更新（如 /tables/t1/game_state/lastNudgeAt）：觸發一次完整同步最安全
-        await pollOnce();
-        return;
+      final evId = segs[0];
+      if (data == null && eventType == 'put') {
+        _feed.remove(evId);
+      } else if (data is Map) {
+        final row = Map<String, dynamic>.from(data);
+        row['id'] ??= evId;
+        _feed[evId] = row;
       }
-
-      await _evaluateDiffs();
+      await _evaluateFeed();
     } catch (_) {}
   }
 
-  Map<String, dynamic> _asMapCollection(dynamic raw) {
-    if (raw is Map) {
-      final out = <String, dynamic>{};
-      raw.forEach((k, v) {
-        if (v is Map) {
-          final row = Map<String, dynamic>.from(v);
-          final id = (row['id']?.toString() ?? k.toString());
-          row['id'] = id;
-          out[id] = row;
-        }
-      });
-      return out;
-    }
+  Future<void> _replaceFeed(Map<String, dynamic> incoming) async {
+    _feed.clear();
+    incoming.forEach((k, v) {
+      if (v is Map) {
+        final row = Map<String, dynamic>.from(v);
+        final id = (row['id']?.toString() ?? k.toString());
+        row['id'] = id;
+        _feed[id] = row;
+      }
+    });
+    await _evaluateFeed();
+  }
+
+  List<String> _toStringList(dynamic raw) {
     if (raw is List) {
-      final out = <String, dynamic>{};
-      for (var i = 0; i < raw.length; i++) {
-        final v = raw[i];
-        if (v is Map) {
-          final row = Map<String, dynamic>.from(v);
-          final id = (row['id']?.toString() ?? '$i');
-          row['id'] = id;
-          out[id] = row;
-        }
-      }
-      return out;
+      return raw.where((e) => e != null).map((e) => e.toString()).toList();
     }
-    return <String, dynamic>{};
-  }
-
-  Future<void> _ingestRootMap(Map<String, dynamic> root) async {
-    _players = _asMapCollection(root['players']);
-    _tables = _asMapCollection(root['tables']);
-    _claims = _asMapCollection(root['claims']);
-    _themes = _asMapCollection(root['theme_sessions']);
-    await _evaluateDiffs();
-  }
-
-  String _playerName(String? id, [String fallback = '夥伴']) {
-    if (id == null || id.isEmpty) return fallback;
-    final p = _players[id];
-    if (p is Map && p['name'] != null && p['name'].toString().trim().isNotEmpty) {
-      return p['name'].toString().trim();
+    if (raw is Map) {
+      return raw.values
+          .where((e) => e != null)
+          .map((e) => e.toString())
+          .toList();
     }
-    return fallback;
+    return const <String>[];
   }
 
-  Future<void> _evaluateDiffs() async {
+  void _recordDedup(String bucket, String key) {
+    if (key.isEmpty) return;
+    switch (bucket) {
+      case 'tables':
+        _emittedTables.add(key);
+        break;
+      case 'nudges':
+        _emittedNudges.add('${playerId}_$key');
+        break;
+      case 'claims':
+        _emittedClaims.add(key);
+        break;
+      case 'approvedClaims':
+        _emittedApprovedClaims.add(key);
+        break;
+      case 'themes':
+        _emittedThemes.add(key);
+        break;
+      case 'scenes':
+        // 先刪再加確保最近一次場景永遠排在尾端（防鎖屏期間 A -> B -> A 來回切換時 lastKnownScene 誤指到 B）
+        _emittedScenes
+          ..remove(key)
+          ..add(key);
+        break;
+      default:
+        break;
+    }
+  }
+
+  Future<void> _evaluateFeed() async {
+    if (!_running) return;
     if (!_primed) {
-      for (final entry in _tables.entries) {
-        final id = entry.key;
-        final t = entry.value as Map<String, dynamic>;
-        _seenTableIds.add(id);
-        final gs = t['game_state'];
-        if (gs is Map && gs['lastNudgeAt'] != null) {
-          _seenNudgeKeys.add('${playerId}_${id}_${gs['lastNudgeAt']}');
-        }
-      }
-      for (final entry in _claims.entries) {
-        final id = entry.key;
-        final c = entry.value as Map<String, dynamic>;
-        _seenClaimIds.add(id);
-        if (c['applicant_id']?.toString() == playerId &&
-            c['status']?.toString() == 'approved') {
-          _seenApprovedMyClaimIds.add(id);
-        }
-      }
-      for (final id in _themes.keys) {
-        _seenThemeIds.add(id);
-      }
+      _seenEventIds.addAll(_feed.keys);
       _primed = true;
+      if (_primeCompleter != null && !_primeCompleter!.isCompleted) {
+        _primeCompleter!.complete();
+      }
       return;
     }
 
-    // 1. 新賽桌開盤 ＆ 房主廣播催人
-    for (final entry in _tables.entries) {
+    final entries = List.of(_feed.entries)
+      ..sort((a, b) {
+        final ta = (a.value['ts'] is num) ? (a.value['ts'] as num).toInt() : 0;
+        final tb = (b.value['ts'] is num) ? (b.value['ts'] as num).toInt() : 0;
+        return ta.compareTo(tb);
+      });
+
+    for (final entry in entries) {
+      if (!_running) return;
       final id = entry.key;
-      final t = entry.value as Map<String, dynamic>;
-      final status = t['status']?.toString() ?? '';
-      final hostId = t['host_id']?.toString() ?? '';
-      final title = t['title']?.toString() ?? '自由賽桌';
-      final hostName = _playerName(
-        hostId,
-        t['host_name']?.toString() ?? '夥伴',
-      );
-      final gs = t['game_state'] is Map
-          ? Map<String, dynamic>.from(t['game_state'] as Map)
-          : const <String, dynamic>{};
+      if (_seenEventIds.contains(id)) continue;
+      _seenEventIds.add(id);
 
-      final rawParts = t['participants'];
-      final amIn = rawParts is List &&
-          rawParts.any((p) => p is Map && p['id']?.toString() == playerId);
+      final ev = entry.value;
+      final actorId = ev['actorId']?.toString() ?? '';
+      if (actorId == playerId) continue;
 
-      if (!_seenTableIds.contains(id)) {
-        _seenTableIds.add(id);
-        if (gs['lastNudgeAt'] != null) {
-          _seenNudgeKeys.add('${playerId}_${id}_${gs['lastNudgeAt']}');
-        }
-        if (status == 'open' && hostId != playerId) {
-          _emittedTables.add(id);
-          await onNotify(
-            '🔥 房主【$hostName】開新賽桌囉！',
-            '【$hostName】正在揪團玩「$title」，點此直接進房參賽或應援預測！',
-            jsonEncode(<String, String>{
-              'action': 'open_table',
-              'tableId': id,
-            }),
-          );
-        }
-      } else if (status == 'open' && gs['lastNudgeAt'] != null) {
-        final nudgeKey = '${playerId}_${id}_${gs['lastNudgeAt']}';
-        if (!_seenNudgeKeys.contains(nudgeKey)) {
-          _seenNudgeKeys.add(nudgeKey);
-          if (hostId != playerId && !amIn) {
-            _emittedNudges.add(nudgeKey);
-            final nudger = gs['lastNudgeBy']?.toString() ?? hostName;
-            await onNotify(
-              '📢 房主【$nudger】緊急催人進房！',
-              '【$nudger】在「$title」呼喚大家加入，點此直達房間！',
-              jsonEncode(<String, String>{
-                'action': 'open_table',
-                'tableId': id,
-              }),
-            );
+      final targetIds = _toStringList(ev['targetIds']).toSet();
+      if (targetIds.isNotEmpty && !targetIds.contains(playerId)) continue;
+
+      final excludeIds = _toStringList(ev['excludeIds']).toSet();
+      if (excludeIds.contains(playerId)) continue;
+
+      final title = ev['title']?.toString() ?? '';
+      final body = ev['body']?.toString() ?? '';
+      if (title.isEmpty) continue;
+
+      final rawPayload = ev['payload'];
+      final payload = rawPayload is String
+          ? rawPayload
+          : jsonEncode(rawPayload ?? const <String, dynamic>{});
+
+      final bucket = ev['dedupBucket']?.toString() ?? '';
+      final dedupKey = ev['dedupKey']?.toString() ?? '';
+      _recordDedup(bucket, dedupKey);
+      try {
+        final decodedPayload = rawPayload is Map
+            ? rawPayload
+            : (rawPayload is String && rawPayload.trimLeft().startsWith('{')
+                ? jsonDecode(rawPayload)
+                : null);
+        if (decodedPayload is Map && decodedPayload['scene'] != null) {
+          final sc = decodedPayload['scene'].toString().trim();
+          if (sc.isNotEmpty) {
+            _recordDedup('scenes', sc);
           }
         }
-      }
-    }
+      } catch (_) {}
 
-    // 2. 好友認證邀請 ＆ 我的任務剛通過入帳
-    for (final entry in _claims.entries) {
-      final id = entry.key;
-      final c = entry.value as Map<String, dynamic>;
-      final status = c['status']?.toString() ?? '';
-      final targetId = c['target_id']?.toString() ?? '';
-      final applicantId = c['applicant_id']?.toString() ?? '';
-      final claimTitle = c['title']?.toString() ?? '任務認證';
-      final pts = c['points']?.toString() ?? '35';
-      final wits = c['witness_ids'] is List
-          ? (c['witness_ids'] as List).map((e) => e.toString()).toSet()
-          : const <String>{};
-
-      if (!_seenClaimIds.contains(id)) {
-        _seenClaimIds.add(id);
-        final needMe =
-            status == 'pending' &&
-            (targetId == playerId || wits.contains(playerId));
-        if (needMe) {
-          _emittedClaims.add(id);
-          final appName = _playerName(applicantId, '朋友');
-          await onNotify(
-            '🕵️ 收到好友認證請求！',
-            '$appName 請你幫忙確認「$claimTitle」，點此直接幫他認證！',
-            jsonEncode(<String, String>{
-              'action': 'verify_claim',
-              'claimId': id,
-            }),
-          );
-        }
-      }
-
-      if (applicantId == playerId &&
-          status == 'approved' &&
-          !_seenApprovedMyClaimIds.contains(id)) {
-        _seenApprovedMyClaimIds.add(id);
-        _emittedApprovedClaims.add(id);
-        await onNotify(
-          '🎉 認證通過！+$pts PT 已入帳！',
-          '你的「$claimTitle」已完成見證認證，點此查看入帳與投票明細！',
-          jsonEncode(<String, String>{
-            'action': 'open_claim_detail',
-            'claimId': id,
-          }),
-        );
-      }
-    }
-
-    // 3. 主題團康遊戲開房通知
-    for (final entry in _themes.entries) {
-      final id = entry.key;
-      final s = entry.value as Map<String, dynamic>;
-      if (!_seenThemeIds.contains(id)) {
-        _seenThemeIds.add(id);
-        final status = s['status']?.toString() ?? '';
-        final hostId = s['host_id']?.toString() ?? '';
-        if (status != 'finished' && hostId != playerId) {
-          _emittedThemes.add(id);
-          await onNotify(
-            '🎪 主題團康活動開房囉！',
-            'Host 已開啟主題遊戲房間，點此立即前往加入！',
-            jsonEncode(const <String, String>{'action': 'open_stage'}),
-          );
-        }
-      }
+      if (!_running) return;
+      await onNotify(title, body, payload);
     }
   }
 }

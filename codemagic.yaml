@@ -1,75 +1,14 @@
-# Codemagic CI/CD — 《跨年英雄紀元》(iOS TestFlight + Android APK/AAB)
+# Codemagic CI/CD — 《跨年英雄紀元》(iOS TestFlight 內部測試 + Android APK)
 # 沿用你《鋼鐵英雄 2.0》的 App Store Connect API 整合名稱 (ironheroes_asc)，免 Mac 雲端自動打包！
+#
+# 💡 推薦使用方式：
+#   1. iOS（TestFlight 內部測試者專用）：請跑 `ios-testflight-upload-only`（不送外部 Beta 審核，上傳完幾分鐘內部測試員即可安裝）
+#   2. Android（直傳 APK 給親友安裝）：請跑 `android-apk`；若在 Codemagic Teams → Code signing identities 上傳固定 keystore
+#      （命名例如 `nye_party_release`）並在下方 `android-apk.environment` 解除註解 `android_signing`，親友之後都能直接覆蓋更新 APK 不掉帳號！
 
 workflows:
-  ios-testflight:
-    name: iOS → TestFlight (跨年英雄紀元)
-    max_build_duration: 60
-    instance_type: mac_mini_m2
-    integrations:
-      app_store_connect: ironheroes_asc
-    environment:
-      flutter: stable
-      xcode: latest
-      cocoapods: default
-      ios_signing:
-        distribution_type: app_store
-        bundle_identifier: com.kerkerlai.nyepartyera
-      vars:
-        BUNDLE_ID: com.kerkerlai.nyepartyera
-        APP_STORE_APPLE_ID: "6832899646"
-        # 新版 altool 無法自動由 Bundle ID 反查 App 時，直接指定 App 的數字 Apple ID
-        APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS: "--apple-id 6832899646"
-    triggering:
-      events: []
-    scripts:
-      - name: Flutter packages
-        script: flutter pub get
-      - name: App SW QA tests
-        script: flutter test
-      - name: Set iOS Bundle Identifier (Runner & RunnerTests)
-        script: |
-          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*RunnerTests;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.RunnerTests;/g" ios/Runner.xcodeproj/project.pbxproj
-          sed -i '' "/RunnerTests/!s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" ios/Runner.xcodeproj/project.pbxproj
-      - name: Prepare iOS config & CocoaPods (if used)
-        script: |
-          flutter build ios --config-only --no-codesign
-          if [ -f ios/Podfile ]; then
-            cd ios && pod install --repo-update
-          fi
-      - name: Apply provisioning profiles
-        script: xcode-project use-profiles
-      - name: Build IPA
-        script: |
-          set -e
-          # pubspec 的 +N 為保底 build 號（目前 TestFlight 已有到 (4)，pubspec 設 +5）
-          PUBSPEC_BUILD=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')
-          LATEST=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/tmp/latest_build_err.log || echo "")
-          if [ -n "$LATEST" ] && [ "$LATEST" -eq "$LATEST" ] 2>/dev/null; then
-            NEXT=$((LATEST + 1))
-            echo "✅ TestFlight 最新 build = $LATEST，本次使用 $NEXT"
-          else
-            echo "⚠️ 無法查詢 TestFlight 最新 build 號（請檢查 API 金鑰權限／App Apple ID）："
-            cat /tmp/latest_build_err.log || true
-            NEXT=$((BUILD_NUMBER + 1))
-          fi
-          if [ -n "$PUBSPEC_BUILD" ] && [ "$NEXT" -lt "$PUBSPEC_BUILD" ]; then
-            NEXT=$PUBSPEC_BUILD
-          fi
-          echo "📦 Build number = $NEXT"
-          flutter build ipa --release \
-            --build-number=$NEXT \
-            --export-options-plist=/Users/builder/export_options.plist
-    artifacts:
-      - build/ios/ipa/*.ipa
-      - /tmp/xcodebuild_logs/*.log
-    publishing:
-      app_store_connect:
-        auth: integration
-        submit_to_testflight: true
-
   ios-testflight-upload-only:
-    name: iOS → TestFlight 只上傳（不送外部審核，給內部測試員即裝）
+    name: iOS → TestFlight 內部測試專用（只上傳不送外部審核，即裝即玩）
     max_build_duration: 60
     instance_type: mac_mini_m2
     integrations:
@@ -97,27 +36,26 @@ workflows:
         script: |
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*RunnerTests;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.RunnerTests;/g" ios/Runner.xcodeproj/project.pbxproj
           sed -i '' "/RunnerTests/!s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" ios/Runner.xcodeproj/project.pbxproj
-      - name: Prepare iOS config & CocoaPods (if used)
+      - name: Prepare iOS config & CocoaPods
         script: |
           flutter build ios --config-only --no-codesign
-          if [ -f ios/Podfile ]; then
-            cd ios && pod install --repo-update
-          fi
-      - name: Apply provisioning profiles
-        script: xcode-project use-profiles
-      - name: Build IPA (same marketing version, next build number)
+      - name: Apply provisioning profiles (Runner only, Internal TestFlight only)
+        script: |
+          xcode-project use-profiles \
+            --project ios/Runner.xcodeproj \
+            --custom-export-options='{"testFlightInternalTestingOnly": true}'
+      - name: Build IPA (next monotonic build number)
         script: |
           set -e
-          # pubspec 的 +N 為保底 build 號（目前 TestFlight 已有到 (4)，pubspec 設 +5）
           PUBSPEC_BUILD=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')
           LATEST=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/tmp/latest_build_err.log || echo "")
           if [ -n "$LATEST" ] && [ "$LATEST" -eq "$LATEST" ] 2>/dev/null; then
             NEXT=$((LATEST + 1))
             echo "✅ TestFlight 最新 build = $LATEST，本次使用 $NEXT"
           else
-            echo "⚠️ 無法查詢 TestFlight 最新 build 號（請檢查 API 金鑰權限／App Apple ID）："
+            echo "⚠️ 無法查詢 TestFlight 最新 build 號（改用單調遞增保底號防撞號）："
             cat /tmp/latest_build_err.log || true
-            NEXT=$((BUILD_NUMBER + 1))
+            NEXT=$((PUBSPEC_BUILD + ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}))
           fi
           if [ -n "$PUBSPEC_BUILD" ] && [ "$NEXT" -lt "$PUBSPEC_BUILD" ]; then
             NEXT=$PUBSPEC_BUILD
@@ -133,6 +71,67 @@ workflows:
       app_store_connect:
         auth: integration
         submit_to_testflight: false
+
+  ios-testflight:
+    name: iOS → TestFlight 外部測試送審（平時內部測試請用上方 upload-only）
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: ironheroes_asc
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.kerkerlai.nyepartyera
+      vars:
+        BUNDLE_ID: com.kerkerlai.nyepartyera
+        APP_STORE_APPLE_ID: "6832899646"
+        APP_STORE_CONNECT_ALTOOL_ADDITIONAL_ARGUMENTS: "--apple-id 6832899646"
+    triggering:
+      events: []
+    scripts:
+      - name: Flutter packages
+        script: flutter pub get
+      - name: App SW QA tests
+        script: flutter test
+      - name: Set iOS Bundle Identifier (Runner & RunnerTests)
+        script: |
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*RunnerTests;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.RunnerTests;/g" ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' "/RunnerTests/!s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" ios/Runner.xcodeproj/project.pbxproj
+      - name: Prepare iOS config & CocoaPods
+        script: |
+          flutter build ios --config-only --no-codesign
+      - name: Apply provisioning profiles (Runner only)
+        script: xcode-project use-profiles --project ios/Runner.xcodeproj
+      - name: Build IPA
+        script: |
+          set -e
+          PUBSPEC_BUILD=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')
+          LATEST=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/tmp/latest_build_err.log || echo "")
+          if [ -n "$LATEST" ] && [ "$LATEST" -eq "$LATEST" ] 2>/dev/null; then
+            NEXT=$((LATEST + 1))
+            echo "✅ TestFlight 最新 build = $LATEST，本次使用 $NEXT"
+          else
+            echo "⚠️ 無法查詢 TestFlight 最新 build 號（改用單調遞增保底號防撞號）："
+            cat /tmp/latest_build_err.log || true
+            NEXT=$((PUBSPEC_BUILD + ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}))
+          fi
+          if [ -n "$PUBSPEC_BUILD" ] && [ "$NEXT" -lt "$PUBSPEC_BUILD" ]; then
+            NEXT=$PUBSPEC_BUILD
+          fi
+          echo "📦 Build number = $NEXT"
+          flutter build ipa --release \
+            --build-number=$NEXT \
+            --export-options-plist=/Users/builder/export_options.plist
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
 
   ios-adhoc:
     name: iOS → Ad Hoc 實機直裝版 (免 TestFlight / 免信箱 / 免審核)
@@ -160,30 +159,33 @@ workflows:
         script: |
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*RunnerTests;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.RunnerTests;/g" ios/Runner.xcodeproj/project.pbxproj
           sed -i '' "/RunnerTests/!s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" ios/Runner.xcodeproj/project.pbxproj
-      - name: Prepare iOS config & CocoaPods (if used)
+      - name: Prepare iOS config & CocoaPods
         script: |
           flutter build ios --config-only --no-codesign
-          if [ -f ios/Podfile ]; then
-            cd ios && pod install --repo-update
-          fi
-      - name: Apply Ad Hoc provisioning profiles
-        script: xcode-project use-profiles
+      - name: Apply Ad Hoc provisioning profiles (Runner only)
+        script: xcode-project use-profiles --project ios/Runner.xcodeproj
       - name: Build Ad Hoc IPA
         script: |
+          set -e
+          PUBSPEC_BUILD=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')
+          NEXT=$((PUBSPEC_BUILD + ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}} + 100))
           flutter build ipa --release \
-            --build-number=$((BUILD_NUMBER + 100)) \
+            --build-number=$NEXT \
             --export-options-plist=/Users/builder/export_options.plist
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
 
   android-apk:
-    name: Android → APK + AAB (跨年英雄紀元)
+    name: Android → APK 親友直裝版 (跨年英雄紀元)
     max_build_duration: 45
-    instance_type: mac_mini_m2
+    instance_type: linux_x2
     environment:
       flutter: stable
       java: 21
+      # ✅ 建議在 Codemagic 上傳固定 Android keystore 後解除以下兩行註解，親友就能無痛直接覆蓋更新 APK 不掉帳號：
+      # android_signing:
+      #   - nye_party_release
     triggering:
       events: []
     scripts:
@@ -191,10 +193,15 @@ workflows:
         script: flutter pub get
       - name: App SW QA tests
         script: flutter test
-      - name: Build Release APK
-        script: flutter build apk --release --build-number=$((BUILD_NUMBER + 1))
-      - name: Build Release AAB
-        script: flutter build appbundle --release --build-number=$((BUILD_NUMBER + 1))
+      - name: Build Release APK (monotonic versionCode >= pubspec)
+        script: |
+          set -e
+          PUBSPEC_BUILD=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+([0-9]+).*/\1/')
+          NEXT=$((PUBSPEC_BUILD + ${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}))
+          if [ -n "$PUBSPEC_BUILD" ] && [ "$NEXT" -lt "$PUBSPEC_BUILD" ]; then
+            NEXT=$PUBSPEC_BUILD
+          fi
+          echo "📦 Android versionCode = $NEXT (Release signing active: $([ -n "${CM_KEYSTORE_PATH:-}" ] && echo YES || echo NO-DEBUG-FALLBACK))"
+          flutter build apk --release --build-number=$NEXT
     artifacts:
       - build/app/outputs/flutter-apk/app-release.apk
-      - build/app/outputs/bundle/release/app-release.aab

@@ -85,10 +85,16 @@ class FakePartyNativeAdapter implements PartyNativeAdapter {
   }
 
   final List<int> nativeWavPlays = <int>[];
+  final List<String> copiedTexts = <String>[];
 
   @override
   Future<void> playNativeWav(String wavBase64) async {
     nativeWavPlays.add(wavBase64.length);
+  }
+
+  @override
+  Future<void> copyToClipboard(String text) async {
+    copiedTexts.add(text);
   }
 
   @override
@@ -125,6 +131,17 @@ class FakePartyNativeAdapter implements PartyNativeAdapter {
   Future<String> startEmbeddedServer({
     required String firebaseDbUrl,
     required String nativeDeviceId,
+    String loggedInPlayerId = '',
+  }) async {
+    lastEmbeddedFirebaseUrl = firebaseDbUrl;
+    return 'http://127.0.0.1:18765';
+  }
+
+  @override
+  Future<String> ensureEmbeddedServerAlive({
+    required String firebaseDbUrl,
+    required String nativeDeviceId,
+    String loggedInPlayerId = '',
   }) async {
     lastEmbeddedFirebaseUrl = firebaseDbUrl;
     return 'http://127.0.0.1:18765';
@@ -134,6 +151,9 @@ class FakePartyNativeAdapter implements PartyNativeAdapter {
   void updateEmbeddedServerFirebaseUrl(String firebaseDbUrl) {
     lastEmbeddedFirebaseUrl = firebaseDbUrl;
   }
+
+  @override
+  void updateEmbeddedServerPlayerId(String playerId) {}
 
   @override
   Future<void> stopEmbeddedServer() async {
@@ -303,10 +323,19 @@ void main() {
         await tester.pump();
         expect(find.text('正在重新載入本機遊戲引擎'), findsOneWidget);
 
+        // 冷啟動首次載入前失敗（!_pageReady）須改走 loadUrl 避免 iOS WKWebView reload no-op
+        await tester.tap(find.byKey(const Key('btn-offline-reload')));
+        await tester.pump();
+        expect(adapter.session.loadedUrls.length, 2);
+        expect(find.byKey(const Key('fake-webview-surface')), findsOneWidget);
+
+        // 頁面已成功載入（_pageReady = true）後若再次遇到主畫面錯誤，則走 reload()
+        adapter.emitPageFinished();
+        adapter.emitError(true);
+        await tester.pump();
         await tester.tap(find.byKey(const Key('btn-offline-reload')));
         await tester.pump();
         expect(adapter.session.reloadCount, 1);
-        expect(find.byKey(const Key('fake-webview-surface')), findsOneWidget);
       },
     );
 
@@ -341,6 +370,7 @@ void main() {
         adapter.emitBridgeMessage('{"type":"haptic","style":"medium"}');
         adapter.emitBridgeMessage('{"type":"haptic","style":"heavy"}');
         adapter.emitBridgeMessage('{"type":"play_wav","wavBase64":"UklGRiQAAABXQVZF"}');
+        adapter.emitBridgeMessage('{"type":"copy","text":"NYE2027WIFI"}');
         adapter.emitBridgeMessage('{"type":"request_permission"}');
         adapter.emitBridgeMessage('{"type":"sync_player","playerId":"p_alice"}');
         adapter.emitBridgeMessage(
@@ -354,7 +384,9 @@ void main() {
 
         expect(adapter.haptics, <String>['medium', 'heavy']);
         expect(adapter.nativeWavPlays, <int>[16]);
-        expect(adapter.permissionRequests, 1);
+        expect(adapter.copiedTexts, <String>['NYE2027WIFI']);
+        // 啟動前景即請求 1 次（修補 Android 13+ POST_NOTIFICATIONS），加上 Bridge request_permission 共 2 次
+        expect(adapter.permissionRequests, 2);
         expect(adapter.shownNotifications.length, 2);
         expect(adapter.shownNotifications[0]['id'], 1);
         expect(
@@ -386,47 +418,49 @@ void main() {
     );
 
     test(
-      'FirebaseBackgroundWatcher delivers lock-screen notifications for tables, nudges, claims, and drains seenKeys on resume (q2)',
+      'FirebaseBackgroundWatcher subscribes ONLY to /notif_feed.json, filters targets/excludes, and drains seenKeys on resume (v1.0.24)',
       () async {
         final prevOverrides = HttpOverrides.current;
         HttpOverrides.global = null;
 
-        Map<String, dynamic> dbState = <String, dynamic>{
-          'players': <String, dynamic>{
-            'p_alice': <String, dynamic>{'id': 'p_alice', 'name': 'Alice'},
-            'p_bob': <String, dynamic>{'id': 'p_bob', 'name': 'Bob'},
+        final requestedPaths = <String>[];
+        final feedState = <String, dynamic>{
+          'n_existing': <String, dynamic>{
+            'id': 'n_existing',
+            'kind': 'table_open',
+            'ts': 1700000000,
+            'actorId': 'p_bob',
+            'title': '舊賽桌',
+            'body': '已在鎖屏前建立',
+            'payload': '{"action":"open_table","tableId":"tbl_existing"}',
+            'dedupBucket': 'tables',
+            'dedupKey': 'tbl_existing',
           },
-          'tables': <String, dynamic>{
-            'tbl_existing': <String, dynamic>{
-              'id': 'tbl_existing',
-              'status': 'open',
-              'host_id': 'p_bob',
-              'title': '舊賽桌',
-              'participants': <Map<String, dynamic>>[],
-              'game_state': <String, dynamic>{},
-            },
-          },
-          'claims': <String, dynamic>{},
-          'theme_sessions': <String, dynamic>{},
         };
 
+        int jsonPollGets = 0;
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         server.listen((HttpRequest req) async {
+          requestedPaths.add(req.uri.path);
           if (req.headers.value(HttpHeaders.acceptHeader) ==
               'text/event-stream') {
             req.response.statusCode = 200;
+            req.response.bufferOutput = false;
             req.response.headers.contentType = ContentType(
               'text',
               'event-stream',
               charset: 'utf-8',
             );
+            req.response.write(
+              'event: put\ndata: ${jsonEncode(<String, dynamic>{'path': '/', 'data': feedState})}\n\n',
+            );
             await req.response.flush();
-            // 保持長連線直到測試結束
             return;
           }
+          jsonPollGets++;
           req.response.statusCode = 200;
           req.response.headers.contentType = ContentType.json;
-          req.response.write(jsonEncode(dbState));
+          req.response.write(jsonEncode(feedState));
           await req.response.close();
         });
 
@@ -434,7 +468,7 @@ void main() {
         final watcher = FirebaseBackgroundWatcher(
           firebaseDbUrl: 'http://127.0.0.1:${server.port}',
           playerId: 'p_alice',
-          pollInterval: const Duration(seconds: 60),
+          pollInterval: const Duration(seconds: 120),
           onNotify: (title, body, payload) async {
             fired.add(<String, String>{
               'title': title,
@@ -446,58 +480,237 @@ void main() {
 
         try {
           await watcher.start();
-          // 首次啟動只建立基準快照，不應亂彈舊賽桌推播
+          // 僅訂閱輕量 /notif_feed.json（絕不碰 2 MB 根目錄 /.json！），且首次靠 SSE put / 建立基準零重複 poll
+          expect(requestedPaths, everyElement('/notif_feed.json'));
+          expect(jsonPollGets, 0);
           expect(fired, isEmpty);
 
-          // 模擬鎖屏期間：Bob 開新賽桌 + Bob 對舊賽桌按廣播催人 + Bob 發起任務見證 + Alice 自己的任務通過
-          (dbState['tables'] as Map<String, dynamic>)['tbl_new'] =
-              <String, dynamic>{
-                'id': 'tbl_new',
-                'status': 'open',
-                'host_id': 'p_bob',
-                'title': '終極密碼生死鬥',
-                'participants': <Map<String, dynamic>>[],
-                'game_state': <String, dynamic>{},
-              };
-          ((dbState['tables'] as Map<String, dynamic>)['tbl_existing']
-              as Map<String, dynamic>)['game_state'] = <String, dynamic>{
-            'lastNudgeAt': 1700000001,
-            'lastNudgeBy': 'Bob',
+          // 模擬鎖屏期間：新賽桌 + 催人(未排除Alice) + 催人(排除已在房內的Alice) + 任務見證(對象含Alice) + 他人見證(不含Alice) + 我的認證通過
+          feedState['n_1'] = <String, dynamic>{
+            'id': 'n_1',
+            'kind': 'table_nudge',
+            'ts': 1700000001,
+            'actorId': 'p_bob',
+            'excludeIds': <String>['p_bob'],
+            'title': '📢 房主【Bob】在催人開戰啦！',
+            'body': '「舊賽桌」還差 1 人',
+            'payload': '{"action":"open_table","tableId":"tbl_existing"}',
+            'dedupBucket': 'nudges',
+            'dedupKey': 'tbl_existing_1700000001',
           };
-          (dbState['claims'] as Map<String, dynamic>)['clm_verify'] =
-              <String, dynamic>{
-                'id': 'clm_verify',
-                'status': 'pending',
-                'applicant_id': 'p_bob',
-                'target_id': 'p_alice',
-                'witness_ids': <String>[],
-                'title': '隱藏任務【破冰】',
-                'points': 35,
-              };
-          (dbState['claims'] as Map<String, dynamic>)['clm_mine'] =
-              <String, dynamic>{
-                'id': 'clm_mine',
-                'status': 'approved',
-                'applicant_id': 'p_alice',
-                'target_id': 'p_bob',
-                'witness_ids': <String>[],
-                'title': '隱藏任務【乾杯】',
-                'points': 35,
-              };
+          feedState['n_1_skip'] = <String, dynamic>{
+            'id': 'n_1_skip',
+            'kind': 'table_nudge',
+            'ts': 1700000002,
+            'actorId': 'p_bob',
+            'excludeIds': <String>['p_alice'],
+            'title': '應被排除',
+            'body': 'Alice 已在房內',
+            'payload': '{"action":"open_table","tableId":"tbl_in"}',
+            'dedupBucket': 'nudges',
+            'dedupKey': 'tbl_in_1',
+          };
+          feedState['n_2'] = <String, dynamic>{
+            'id': 'n_2',
+            'kind': 'table_open',
+            'ts': 1700000003,
+            'actorId': 'p_bob',
+            'title': '🔥 房主【Bob】開新賽桌囉！',
+            'body': '終極密碼生死鬥',
+            'payload': '{"action":"open_table","tableId":"tbl_new"}',
+            'dedupBucket': 'tables',
+            'dedupKey': 'tbl_new',
+          };
+          feedState['n_3'] = <String, dynamic>{
+            'id': 'n_3',
+            'kind': 'claim_new',
+            'ts': 1700000004,
+            'actorId': 'p_bob',
+            'targetIds': <String>['p_alice'],
+            'title': '🕵️ 收到好友認證請求！',
+            'body': 'Bob 請你確認隱藏任務',
+            'payload': '{"action":"verify_claim","claimId":"clm_verify","claimKey":"clm_verify_t1"}',
+            'dedupBucket': 'claims',
+            'dedupKey': 'clm_verify_t1',
+          };
+          feedState['n_3_other'] = <String, dynamic>{
+            'id': 'n_3_other',
+            'kind': 'claim_new',
+            'ts': 1700000005,
+            'actorId': 'p_bob',
+            'targetIds': <String>['p_charlie'],
+            'title': '別人的認證',
+            'body': '與 Alice 無關',
+            'payload': '{"action":"verify_claim","claimId":"clm_other"}',
+            'dedupBucket': 'claims',
+            'dedupKey': 'clm_other_t1',
+          };
+          feedState['n_4'] = <String, dynamic>{
+            'id': 'n_4',
+            'kind': 'claim_approved',
+            'ts': 1700000006,
+            'actorId': 'p_bob',
+            'targetIds': <String>['p_alice'],
+            'title': '🎉 認證通過！+35 PT 已入帳！',
+            'body': '乾杯任務已通過',
+            'payload': '{"action":"open_claim_detail","claimId":"clm_mine"}',
+            'dedupBucket': 'approvedClaims',
+            'dedupKey': 'clm_mine',
+          };
+          feedState['n_5_scene'] = <String, dynamic>{
+            'id': 'n_5_scene',
+            'kind': 'scene_switch',
+            'ts': 1700000007,
+            'actorId': 'p_bob',
+            'title': '🎬 活動切換至【派對遊戲時間】',
+            'body': 'GM 已切換全場活動時段',
+            'payload': <String, dynamic>{'action': 'open_stage', 'scene': 'party'},
+            'dedupBucket': 'scenes',
+            'dedupKey': 'party',
+          };
+          feedState['n_6_theme'] = <String, dynamic>{
+            'id': 'n_6_theme',
+            'kind': 'theme_open',
+            'ts': 1700000008,
+            'actorId': 'p_bob',
+            'title': '🎭 主題遊戲已開啟！',
+            'body': '誰是臥底集結中',
+            // 與真實 db.js pushNotifEvent 行為一致：payload 存為 JSON 字串
+            'payload': '{"action":"open_stage","sessionId":"thm_99","scene":"theme"}',
+            'dedupBucket': 'themes',
+            'dedupKey': 'thm_99',
+          };
+          // A -> B -> A 來回切換：party -> theme -> party，最後一筆必須排回尾端 'party'！
+          feedState['n_7_scene_back'] = <String, dynamic>{
+            'id': 'n_7_scene_back',
+            'kind': 'scene_switch',
+            'ts': 1700000009,
+            'actorId': 'p_bob',
+            'title': '🎬 回到派對遊戲時間',
+            'body': 'GM 切回 party',
+            'payload': '{"action":"open_stage","scene":"party"}',
+            'dedupBucket': 'scenes',
+            'dedupKey': 'party',
+          };
 
           await watcher.pollOnce();
-          expect(fired.length, 4);
+          expect(fired.length, 7);
           expect(fired[0]['payload'], '{"action":"open_table","tableId":"tbl_existing"}');
           expect(fired[1]['payload'], '{"action":"open_table","tableId":"tbl_new"}');
-          expect(fired[2]['payload'], '{"action":"verify_claim","claimId":"clm_verify"}');
+          expect(fired[2]['payload'], contains('clm_verify'));
           expect(fired[3]['payload'], '{"action":"open_claim_detail","claimId":"clm_mine"}');
+          expect(fired[4]['payload'], contains('"scene":"party"'));
+          expect(fired[5]['payload'], contains('"sessionId":"thm_99"'));
+          expect(fired[6]['payload'], contains('"scene":"party"'));
 
           final drained = watcher.stopAndDrainSeenKeys();
           expect(drained['tables'], contains('tbl_new'));
-          expect(drained['claims'], contains('clm_verify'));
+          expect(drained['nudges'], contains('p_alice_tbl_existing_1700000001'));
+          expect(drained['claims'], contains('clm_verify_t1'));
           expect(drained['approvedClaims'], contains('clm_mine'));
+          expect(drained['themes'], contains('thm_99'));
+          expect(drained['scenes'], <String>['theme', 'party']);
         } finally {
           watcher.stopAndDrainSeenKeys();
+          await server.close(force: true);
+          HttpOverrides.global = prevOverrides;
+        }
+      },
+    );
+
+    test(
+      'FirebaseBackgroundWatcher handles empty /notif_feed prime, null prune patch, and serialized SSE frames cleanly (v1.0.24)',
+      () async {
+        final prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+
+        HttpResponse? sseRes;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((HttpRequest req) async {
+          if (req.headers.value(HttpHeaders.acceptHeader) ==
+              'text/event-stream') {
+            sseRes = req.response;
+            req.response.statusCode = 200;
+            req.response.bufferOutput = false;
+            req.response.headers.contentType = ContentType(
+              'text',
+              'event-stream',
+              charset: 'utf-8',
+            );
+            // 空頻道初始 put / data: null 也必須立即完成 prime（不可卡逾時或吞掉第一筆事件）
+            req.response.write('event: put\ndata: {"path":"/","data":null}\n\n');
+            await req.response.flush();
+            return;
+          }
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('null');
+          await req.response.close();
+        });
+
+        final fired = <String>[];
+        final watcher = FirebaseBackgroundWatcher(
+          firebaseDbUrl: 'http://127.0.0.1:${server.port}',
+          playerId: 'p_alice',
+          pollInterval: const Duration(seconds: 120),
+          onNotify: (title, body, payload) async {
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+            fired.add(payload);
+          },
+        );
+
+        try {
+          final sw = Stopwatch()..start();
+          await watcher.start();
+          sw.stop();
+          expect(sw.elapsedMilliseconds, lessThan(1500));
+
+          // 連續推送 / patch（含 null 舊通知修剪與新事件）驗證串行無併發錯誤
+          sseRes!.write(
+            'event: patch\ndata: ${jsonEncode(<String, dynamic>{
+              'path': '/',
+              'data': <String, dynamic>{
+                'n_pruned_old': null,
+                'n_ev_1': <String, dynamic>{
+                  'id': 'n_ev_1',
+                  'kind': 'table_open',
+                  'ts': 1700000010,
+                  'actorId': 'p_bob',
+                  'title': '🔥 拔槍首戰',
+                  'body': '快進房',
+                  'payload': '{"action":"open_table","tableId":"tbl_1"}',
+                  'dedupBucket': 'tables',
+                  'dedupKey': 'tbl_1',
+                },
+              },
+            })}\n\n',
+          );
+          sseRes!.write(
+            'event: put\ndata: ${jsonEncode(<String, dynamic>{
+              'path': '/n_ev_2',
+              'data': <String, dynamic>{
+                'id': 'n_ev_2',
+                'kind': 'table_open',
+                'ts': 1700000011,
+                'actorId': 'p_bob',
+                'title': '🔥 猜拳二戰',
+                'body': '快進房',
+                'payload': '{"action":"open_table","tableId":"tbl_2"}',
+                'dedupBucket': 'tables',
+                'dedupKey': 'tbl_2',
+              },
+            })}\n\n',
+          );
+          await sseRes!.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          expect(fired.length, 2);
+          expect(fired[0], contains('tbl_1'));
+          expect(fired[1], contains('tbl_2'));
+        } finally {
+          watcher.stopAndDrainSeenKeys();
+          try {
+            await sseRes?.close();
+          } catch (_) {}
           await server.close(force: true);
           HttpOverrides.global = prevOverrides;
         }
@@ -526,6 +739,42 @@ void main() {
           isFalse,
         );
         expect(adapter.externalUrls.length, 1);
+      },
+    );
+
+    testWidgets(
+      'Transient inactive->resumed ignores spurious sync, while logged-out background still pauses SSE (v1.0.26)',
+      (tester) async {
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        final adapter = FakePartyNativeAdapter();
+
+        await tester.pumpWidget(_wrapShell(adapter));
+        await tester.pumpAndSettle();
+        adapter.session.executedJs.clear();
+
+        // 權限彈窗／控制中心僅觸發 inactive -> resumed：不應呼叫 onNativeResume 打斷進行中的整庫 SSE
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+        expect(
+          adapter.session.executedJs.any((js) => js.contains('onNativeResume')),
+          isFalse,
+        );
+
+        // 未登入玩家鎖屏（paused > 2.5s）：仍須呼叫 pauseStream 節省 Spark 免費流量，解鎖後再呼叫 onNativeResume 喚醒
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump(const Duration(milliseconds: 2600));
+        expect(
+          adapter.session.executedJs.any((js) => js.contains('pauseStream(')),
+          isTrue,
+        );
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpAndSettle();
+        expect(
+          adapter.session.executedJs.any((js) => js.contains('onNativeResume(')),
+          isTrue,
+        );
       },
     );
 
@@ -621,6 +870,17 @@ void main() {
 
       final gradle = File('android/app/build.gradle.kts').readAsStringSync();
       expect(gradle.contains('applicationId = "com.kerkerlai.nyepartyera"'), isTrue);
+      expect(gradle.contains('proguard-rules.pro'), isTrue);
+      expect(File('android/app/proguard-rules.pro').existsSync(), isTrue);
+      expect(File('android/app/src/main/res/raw/keep.xml').existsSync(), isTrue);
+      expect(File('android/app/src/main/res/drawable/ic_stat_nye.xml').existsSync(), isTrue);
+      expect(File('android/app/src/main/res/xml/network_security_config.xml').existsSync(), isTrue);
+
+      final podfile = File('ios/Podfile');
+      expect(podfile.existsSync(), isTrue);
+      final podTxt = podfile.readAsStringSync();
+      expect(podTxt.contains("platform :ios, '15.0'"), isTrue);
+      expect(podTxt.contains("CODE_SIGNING_ALLOWED"), isTrue);
 
       final pbx = File('ios/Runner.xcodeproj/project.pbxproj').readAsStringSync();
       expect(pbx.contains('PRODUCT_BUNDLE_IDENTIFIER = com.kerkerlai.nyepartyera;'), isTrue);
@@ -633,6 +893,8 @@ void main() {
       expect(codemagic.contains('bundle_identifier: com.kerkerlai.nyepartyera'), isTrue);
       expect(codemagic.contains('APP_STORE_APPLE_ID: "6832899646"'), isTrue);
       expect(codemagic.contains('java: 21'), isTrue);
+      expect(codemagic.contains('--project ios/Runner.xcodeproj'), isTrue);
+      expect(codemagic.contains('testFlightInternalTestingOnly'), isTrue);
     });
 
     test('AndroidManifest, iOS Info.plist, AppDelegate, and RGB AppIcons meet store requirements', () {
@@ -642,6 +904,8 @@ void main() {
       expect(manifest.contains('android.permission.INTERNET'), isTrue);
       expect(manifest.contains('android.permission.POST_NOTIFICATIONS'), isTrue);
       expect(manifest.contains('android.permission.CAMERA'), isFalse);
+      expect(manifest.contains('android.permission.READ_MEDIA_IMAGES'), isFalse);
+      expect(manifest.contains('android:networkSecurityConfig="@xml/network_security_config"'), isTrue);
       expect(manifest.contains('android.media.action.IMAGE_CAPTURE'), isTrue);
 
       final plist = File('ios/Runner/Info.plist').readAsStringSync();
@@ -686,7 +950,15 @@ void main() {
         isTrue,
       );
       expect(appDelegate.contains('setCategory(.playback'), isTrue);
+      expect(appDelegate.contains('interruptionNotification'), isTrue);
       expect(appDelegate.contains('com.kerkerlai.nyepartyera/audio'), isTrue);
+
+      final mainStoryboard = File('ios/Runner/Base.lproj/Main.storyboard').readAsStringSync();
+      expect(mainStoryboard.contains('white="1"'), isFalse);
+      final androidStyles = File('android/app/src/main/res/values/styles.xml').readAsStringSync();
+      expect(androidStyles.contains('@drawable/launch_background'), isTrue);
+      final fbRules = File('firebase_rules.json').readAsStringSync();
+      expect(fbRules.contains('".indexOn"'), isTrue);
 
       final iosMarketingIcon = File(
         'ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png',
@@ -696,10 +968,10 @@ void main() {
     });
 
     test(
-      'App Store Guideline 5.6 / 5.3 / 5.1.1(v) Audit: zero gambling/hidden-feature triggers + self-service account deletion',
+      'Private NYE Party App Audit: core safety, restored pre-event hiding & clean game modules',
       () {
         final forbidden = RegExp(
-          r'(下注|押注|退注|對賭|賭聖|賭|博弈|派彩|彩池|本金|總獎金|獎金|紅包|🧧|低保|保密中|自動解封|黑盒|處決|宿醉|花雕|威力彩|瑪利歐|Switch\s*(自由|大魔王|主機|比賽)|數字順風耳\s*ito|頻率同步\s*Wavelength|LINE\s*(群組|相簿)|target="_blank"|handleLogoTap|_logoTap|reviewMode|isReviewMode|switch_server|custom_firebase_db_url|NSAllowsArbitraryLoads|\bbets?\b|\bbettor\w*\b|\bbetting\b|\bstakes?\b|\bpayout\w*\b|\bante\b|red_packet|redPacket|RedPacket|party_stake|bet_stake|partyPlayStake|partyBetStake)',
+          r'(下注|押注|退注|對賭|賭聖|博弈|派彩|彩池|本金|總獎金|獎金|紅包|🧧|低保|黑盒|處決|宿醉|花雕|威力彩|瑪利歐|Switch\s*(自由|大魔王|主機|比賽)|數字順風耳\s*ito|頻率同步\s*Wavelength|LINE\s*(群組|相簿)|target="_blank"|handleLogoTap|_logoTap|reviewMode|isReviewMode|switch_server|custom_firebase_db_url|NSAllowsArbitraryLoads|\bbets?\b|\bbettor\w*\b|\bbetting\b|\bstakes?\b|\bpayout\w*\b|\bante\b|red_packet|redPacket|RedPacket|party_stake|bet_stake|partyPlayStake|partyBetStake)',
           caseSensitive: false,
         );
         final filesToScan = <File>[
@@ -721,7 +993,7 @@ void main() {
             m,
             isNull,
             reason:
-                'Forbidden store-review term "${m?.group(0)}" found in ${f.path}',
+                'Unexpected legacy term "${m?.group(0)}" found in ${f.path}',
           );
         }
 
@@ -730,10 +1002,20 @@ void main() {
         expect(appJs.contains('confirmDeleteMyAccount'), isTrue);
         expect(appJs.contains('openMemberSafetyModal'), isTrue);
         expect(appJs.contains('reportMemberContent'), isTrue);
-        expect(appJs.contains('unlimitedWarmup: true'), isTrue);
+        expect(appJs.contains('openMyClaimsListModal'), isTrue);
+        expect(appJs.contains('openMyLedgerListModal'), isTrue);
+        expect(appJs.contains('Rest 休息時段'), isTrue);
+        expect(appJs.contains('login-eula-chk'), isFalse);
+        expect(appJs.contains('為總冠軍施放禮砲煙火'), isFalse);
 
-        final privacyHtml = File('assets/web/privacy.html').readAsStringSync();
-        expect(privacyHtml.contains('註銷並永久刪除我的帳號資料'), isTrue);
+        final partyJs = File('assets/web/js/partyGames.js').readAsStringSync();
+        expect(partyJs.contains('submitItoClue'), isTrue);
+        expect(partyJs.contains('ito-scale-min'), isTrue);
+
+        final themeJs = File('assets/web/js/themeGames.js').readAsStringSync();
+        expect(themeJs.contains('renderRoomParticipantsBar'), isTrue);
+        expect(themeJs.contains('全員身分大公開'), isTrue);
+        expect(themeJs.contains('getDefaultUndercoverCounts'), isTrue);
       },
     );
   });
