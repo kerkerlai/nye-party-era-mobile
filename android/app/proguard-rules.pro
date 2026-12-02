@@ -5,7 +5,7 @@
 -keep class io.flutter.view.** { *; }
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
-
+-dontwarn com.google.android.play.core.**
 # flutter_local_notifications (18.x uses Gson RuntimeTypeAdapterFactory & TypeToken)
 -keep class com.dexterous.** { *; }
 -keepattributes Signature
