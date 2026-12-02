@@ -871,7 +871,8 @@ void main() {
       final gradle = File('android/app/build.gradle.kts').readAsStringSync();
       expect(gradle.contains('applicationId = "com.kerkerlai.nyepartyera"'), isTrue);
       expect(gradle.contains('proguard-rules.pro'), isTrue);
-      expect(File('android/app/proguard-rules.pro').existsSync(), isTrue);
+      final proguard = File('android/app/proguard-rules.pro').readAsStringSync();
+      expect(proguard.contains('-dontwarn com.google.android.play.core.**'), isTrue);
       expect(File('android/app/src/main/res/raw/keep.xml').existsSync(), isTrue);
       expect(File('android/app/src/main/res/drawable/ic_stat_nye.xml').existsSync(), isTrue);
       expect(File('android/app/src/main/res/xml/network_security_config.xml').existsSync(), isTrue);
@@ -893,6 +894,7 @@ void main() {
       expect(codemagic.contains('bundle_identifier: com.kerkerlai.nyepartyera'), isTrue);
       expect(codemagic.contains('APP_STORE_APPLE_ID: "6832899646"'), isTrue);
       expect(codemagic.contains('java: 21'), isTrue);
+      expect(codemagic.contains('instance_type: linux_x2'), isFalse);
       expect(codemagic.contains('--project ios/Runner.xcodeproj'), isTrue);
       expect(codemagic.contains('testFlightInternalTestingOnly'), isTrue);
     });
@@ -998,6 +1000,19 @@ void main() {
         }
 
         final appJs = File('assets/web/js/app.js').readAsStringSync();
+        final dbJs = File('assets/web/js/db.js').readAsStringSync();
+        expect(
+          dbJs.contains(
+            r'? `${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`',
+          ),
+          isTrue,
+        );
+        expect(
+          RegExp(
+            r'putHeaders\["If-Match"\]\s*=\s*etag;\s*const\s+putRes\s*=\s*await\s+fetch\([^)]*print=silent',
+          ).hasMatch(dbJs),
+          isFalse,
+        );
         expect(appJs.contains('onClickHostTab'), isTrue);
         expect(appJs.contains('confirmDeleteMyAccount'), isTrue);
         expect(appJs.contains('openMemberSafetyModal'), isTrue);

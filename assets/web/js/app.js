@@ -2763,6 +2763,8 @@
         setSavedPlayerId(newId);
         window.PartyFX.playTone("win");
         await this.refreshAll(true);
+      } catch (err) {
+        this.toast(`❌ 加入失敗：${err?.message || "網路連線異常，請再試一次！"}`);
       } finally {
         this._loginBusy = false;
       }

@@ -796,7 +796,11 @@
               }
               const putHeaders = { "Content-Type": "application/json" };
               if (etag) putHeaders["If-Match"] = etag;
-              const putRes = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, {
+              // Firebase RTDB 禁止將 If-Match 與 ?print=silent 混用（會回傳 HTTP 400）
+              const putUrl = etag
+                ? `${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`
+                : `${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`;
+              const putRes = await fetch(putUrl, {
                 method: "PUT",
                 headers: putHeaders,
                 body: JSON.stringify(prepared),
@@ -806,7 +810,8 @@
                 return;
               }
               if (!putRes.ok) {
-                throw new Error(`Firebase PUT ${table}/${fbKey} failed (${putRes.status})`);
+                const errTxt = await putRes.text().catch(() => "");
+                throw new Error(`Firebase PUT ${table}/${fbKey} failed (${putRes.status})${errTxt ? `: ${errTxt}` : ""}`);
               }
               cacheSetRow(fbUrl, table, fbKey, prepared);
               inserted.push(normalizeFirebaseRow(table, prepared));
@@ -1045,7 +1050,11 @@
           }
           const putHeaders = { "Content-Type": "application/json" };
           if (etag) putHeaders["If-Match"] = etag;
-          const putRes = await fetch(`${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`, {
+          // Firebase RTDB 禁止將 If-Match 與 ?print=silent 混用（會回傳 HTTP 400）
+          const putUrl = etag
+            ? `${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json`
+            : `${fbUrl}/${table}/${encodeURIComponent(fbKey)}.json?print=silent`;
+          const putRes = await fetch(putUrl, {
             method: "PUT",
             headers: putHeaders,
             body: JSON.stringify(bodyVal),
@@ -1055,7 +1064,8 @@
             continue;
           }
           if (!putRes.ok) {
-            throw new Error(`Firebase transact PUT ${table}/${fbKey} failed (${putRes.status})`);
+            const errTxt = await putRes.text().catch(() => "");
+            throw new Error(`Firebase transact PUT ${table}/${fbKey} failed (${putRes.status})${errTxt ? `: ${errTxt}` : ""}`);
           }
           cacheSetRow(fbUrl, table, fbKey, bodyVal);
           return {
